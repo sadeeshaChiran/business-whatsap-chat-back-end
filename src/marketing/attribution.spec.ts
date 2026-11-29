@@ -20,3 +20,16 @@ describe('campaign attribution helpers', () => {
     expect(CampaignsService.targetUrl({ channel: 'instagram', target: '@myshop', prefill_text: '', slug: 'abc123' })).toBe('https://ig.me/m/myshop?ref=abc123');
   });
 });
+
+describe('the post behind an ad click (one ad can show several posts)', () => {
+  const { postKeys } = require('./attribution');
+  it('reads the post / reel id from every link shape Meta sends', () => {
+    expect(postKeys('https://www.facebook.com/1097335392824535')).toEqual(['1097335392824535']);
+    expect(postKeys('https://web.facebook.com/reel/1097335392824535')).toEqual(['1097335392824535']);
+    expect(postKeys('https://web.facebook.com/Amaarcfashion/posts/pfbid029VKgjK5bqmhwn7jbXbKwcNxfiEG2u9ndHknkoGiRuSf14k33aL6x3Sf9ZXgmtqDil#'))
+      .toEqual(['pfbid029VKgjK5bqmhwn7jbXbKwcNxfiEG2u9ndHknkoGiRuSf14k33aL6x3Sf9ZXgmtqDil']);
+    expect(postKeys('https://fb.me/2bpIA2TsDB')).toEqual(['2bpIA2TsDB', 'fb.me/2bpIA2TsDB']);
+    expect(postKeys('https://www.instagram.com/p/DdMcSWHDGv2/')).toEqual(['DdMcSWHDGv2']);
+    expect(postKeys('')).toEqual([]);
+  });
+});
