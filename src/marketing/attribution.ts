@@ -81,10 +81,37 @@ export async function attributeRef(ds: DataSource, conversationId: number, compa
 }
 
 /** Meta ad: the campaign that lists this ad id, or the ad's Meta campaign id. */
+/**
+ * The post / reel behind an ad click, from the link Meta sends with it: "facebook.com/1097335392824535",
+ * "facebook.com/reel/1097335392824535", ".../posts/pfbid0…", "fb.me/2bpIA2TsDB", "instagram.com/p/DdMcSWHDGv2".
+ * One Meta ad can show SEVERAL posts (Ama Fashion "Delivery 130 _Group_1": the Heart reel and another post) –
+ * a campaign that lists the post wins over the campaign that lists only the ad id.
+ */
+export function postKeys(url: string | null | undefined): string[] {
+  const text = String(url ?? '').trim();
+  if (!text) return [];
+  const keys = new Set<string>();
+  const short = text.match(/fb\.me\/([A-Za-z0-9_-]+)/i);
+  if (short) { keys.add(short[1]); keys.add(`fb.me/${short[1]}`); }
+  for (const m of text.matchAll(/(?:facebook\.com\/(?:[^/?#]+\/)?(?:reel|posts|videos|permalink|photos)?\/?|story_fbid=|fbid=)((?:pfbid)?[A-Za-z0-9]{8,})/gi)) {
+    if (/^\d{8,}$/.test(m[1]) || /^pfbid/i.test(m[1])) keys.add(m[1]);
+  }
+  const insta = text.match(/instagram\.com\/(?:p|reel|reels)\/([A-Za-z0-9_-]+)/i);
+  if (insta) keys.add(insta[1]);
+  return [...keys];
+}
+
 export async function attributeAd(ds: DataSource, conversationId: number, companyId: number, adId: string): Promise<boolean> {
   const [cache] = await ds.query(`SELECT campaign_id FROM marketing_ad_cache WHERE ad_id = $1`, [adId]);
   const metaCampaignId = cache?.campaign_id ? String(cache.campaign_id) : null;
-  const [found] = await ds.query(`
+  const [conversation] = await ds.query(`SELECT ad_source_url FROM bot_conversation WHERE id = $1`, [conversationId]).catch(() => []);
+  const keys = postKeys(conversation?.ad_source_url);
+  const [byPost] = keys.length ? await ds.query(`
+    SELECT id, tag FROM marketing_campaign
+     WHERE company_id = $1 AND status = 'active' AND meta_ad_ids ?| $2::text[]
+       AND (starts_at IS NULL OR starts_at <= $3::date) AND (ends_at IS NULL OR ends_at >= $3::date)
+     ORDER BY id DESC LIMIT 1`, [companyId, keys, sriLankaToday()]) : [];
+  const [found] = byPost ? [byPost] : await ds.query(`
     SELECT id, tag FROM marketing_campaign
      WHERE company_id = $1 AND status = 'active'
        AND (meta_ad_ids ? $2 OR ($3::text IS NOT NULL AND meta_campaign_ids ? $3))
