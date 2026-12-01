@@ -11,7 +11,10 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { createHmac, createVerify, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
+import { createHmac, createVerify, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'crypto';
+import { promisify } from 'util';
+
+const scryptAsync = promisify(scrypt) as (password: string, salt: string, keylen: number) => Promise<Buffer>;
 import { Repository } from 'typeorm';
 import { Company } from '../company/entities/company.entity';
 import { Industry } from '../company/industry/entities/industry.entity';
@@ -50,6 +53,7 @@ interface CachedAccount {
 }
 
 const ACCOUNT_CACHE_MS = 15_000;
+const RENEW_AFTER_S = 12 * 60 * 60;   // a token is renewed at most twice a day per device
 const MAX_FAILED_LOGINS = 8;
 const LOCK_MINUTES = 15;
 const INVALID_LOGIN = 'Invalid email or password.';
@@ -59,7 +63,8 @@ export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   private readonly jwtSecret: string;
   private readonly jwtSecrets: string[];
-  private readonly jwtTtlSeconds = Number(process.env.JWT_TTL_SECONDS ?? 60 * 60 * 24 * 7);
+  // 30 days, renewed while the app is used (see renewIfOld): a person who opens the app at least once a month stays signed in
+  private readonly jwtTtlSeconds = Number(process.env.JWT_TTL_SECONDS ?? 60 * 60 * 24 * 30);
   private googleCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
   private readonly accountCache = new Map<number, CachedAccount>();
 
@@ -159,13 +164,16 @@ export class AuthService {
       .orderBy('u.email_verified_at IS NULL', 'ASC')
       .addOrderBy('u.id', 'ASC')
       .getMany();
-    const user = candidates.length > 1
-      ? candidates.find((row) => this.verifyPassword(loginDto.password, row.password_hash)) ?? candidates[0]
-      : candidates[0];
+    let user = candidates[0];
+    if (candidates.length > 1) {
+      for (const row of candidates) {
+        if (await this.verifyPasswordAsync(loginDto.password, row.password_hash)) { user = row; break; }
+      }
+    }
 
     if (!user) {
       // same work as a real check so response time does not reveal which emails exist
-      this.verifyPassword(loginDto.password, `${'0'.repeat(32)}:${'0'.repeat(128)}`);
+      await this.verifyPasswordAsync(loginDto.password, `${'0'.repeat(32)}:${'0'.repeat(128)}`);
       throw new UnauthorizedException(INVALID_LOGIN);
     }
     if (user.locked_until && new Date(user.locked_until) > new Date()) {
@@ -174,7 +182,7 @@ export class AuthService {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
-    if (!this.verifyPassword(loginDto.password, user.password_hash)) {
+    if (!(await this.verifyPasswordAsync(loginDto.password, user.password_hash))) {
       const failed = Number(user.failed_login_count ?? 0) + 1;
       await this.userRepository.update(user.id, {
         failed_login_count: failed >= MAX_FAILED_LOGINS ? 0 : failed,
@@ -423,6 +431,22 @@ export class AuthService {
   }
 
   /** Signature + expiry only. Use authenticate() for requests. */
+  /**
+   * A token older than RENEW_AFTER_S gets a fresh one (sent back in the X-Session-Token header and saved by the app),
+   * so the 30 days count from the last use, not from the login – nobody is signed out while they use the app.
+   */
+  async renewIfOld(token: string): Promise<string | null> {
+    try {
+      const payload = this.verifyToken(token);
+      if (Math.floor(Date.now() / 1000) - Number(payload.iat ?? 0) < RENEW_AFTER_S) return null;
+      const user = await this.userRepository.findOne({ where: { id: Number(payload.sub) } });
+      if (!user || Number(user.token_version ?? 0) !== Number(payload.tv ?? 0)) return null;
+      return this.generateToken(user);
+    } catch {
+      return null;
+    }
+  }
+
   verifyToken(token: string): JwtPayload {
     const parts = token.split('.');
     if (parts.length !== 3) throw new UnauthorizedException('Your session is not valid. Please log in again.');
@@ -565,6 +589,14 @@ export class AuthService {
     const salt = randomBytes(16).toString('hex');
     const hash = scryptSync(password, salt, 64).toString('hex');
     return `${salt}:${hash}`;
+  }
+
+  /** Same check without blocking the server for every other request while it runs (scrypt is slow on purpose). */
+  async verifyPasswordAsync(password: string, storedValue: string): Promise<boolean> {
+    const [salt, storedHash] = String(storedValue ?? '').split(':');
+    if (!salt || !storedHash) return false;
+    const computedHash = (await scryptAsync(password, salt, 64)).toString('hex');
+    return this.safeCompare(computedHash, storedHash);
   }
 
   verifyPassword(password: string, storedValue: string): boolean {

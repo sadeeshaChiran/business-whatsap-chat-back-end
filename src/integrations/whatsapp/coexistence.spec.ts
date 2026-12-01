@@ -67,3 +67,39 @@ describe('WhatsApp coexistence webhooks (Business app + Cloud API on one number)
     expect(pushes.length).toBe(1);
   });
 });
+
+describe('phone echo: the Business app greeting does not switch the bot off', () => {
+  const { looksAutomatic } = require('./coexistence');
+  it('the greeting sent 1-2 seconds after the customer, or the same text in other chats → automatic', () => {
+    expect(looksAutomatic(1, 0, 'Thank you for contacting Amaarc! Please let us know how we can help you.')).toBe(true);
+    expect(looksAutomatic(600, 3, 'Thank you for contacting Amaarc! Please let us know how we can help you.')).toBe(true);
+  });
+  it('the owner typing an answer later → the bot steps back', () => {
+    expect(looksAutomatic(95, 0, 'Hari miss, heta yawannam')).toBe(false);
+    expect(looksAutomatic(null, 0, 'Hari miss')).toBe(false);
+    expect(looksAutomatic(2, 5, '')).toBe(false);   // a photo without text: a person sent it
+  });
+});
+
+describe('history sync after connecting a number does not slow the app (1 Dec)', () => {
+  it('answers the webhook at once, saves in the background and sends ONE live update for the batch', async () => {
+    const events: any[] = [];
+    let inserts = 0, chatLookups = 0;
+    const ds: any = { query: async (sql: string) => {
+      if (sql.includes('FROM whatsapp_channels')) return [{ id: 5, company_id: 39 }];
+      if (sql.includes('SELECT id FROM bot_channel_user')) { chatLookups += 1; return [{ id: 77 }]; }
+      if (sql.includes('FROM bot_conversation WHERE bot_channel_user_id')) return [{ id: 900 }];
+      if (sql.includes('INSERT INTO bot_message')) { inserts += 1; return [{ id: inserts }]; }
+      return [];
+    } };
+    const service = new CoexistenceService(ds, { trigger: (...args: any[]) => events.push(args) } as any);
+    const messages = Array.from({ length: 40 }, (_, i) => ({ from: '94771234567', id: `wamid.H${i}`, timestamp: String(1760000000 + i), type: 'text', text: { body: `m${i}` } }));
+    const result = await service.handle(hook('history', { history: [{ metadata: { phase: 0, chunk_order: 1, progress: 100 }, threads: [{ id: '94771234567', messages }] }] }));
+    expect(result).toEqual({ accepted: true, coexistence: { history_queued: 40 } });
+    await (service as any).historyQueue;
+    expect(inserts).toBe(40);
+    expect(chatLookups).toBe(1);                        // one customer → looked up once, not 40 times
+    expect(events).toHaveLength(1);
+    expect(events[0][2]).toMatchObject({ history_import: true, conversations: 1 });
+  });
+});
