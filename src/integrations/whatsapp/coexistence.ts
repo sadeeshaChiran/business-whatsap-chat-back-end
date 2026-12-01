@@ -120,6 +120,8 @@ export class CoexistenceService {
     @Optional() private readonly pusher?: PusherService,
   ) {}
 
+  private historyQueue: Promise<void> = Promise.resolve();
+
   /** Handles the coexistence fields of a webhook. null = the webhook had none (normal messages go on as before). */
   async handle(body: unknown): Promise<{ accepted: true; coexistence: Record<string, number> } | null> {
     const changes = parseCoexistence(body);
@@ -132,6 +134,16 @@ export class CoexistenceService {
         continue;
       }
       try {
+        if (change.field === 'history') {
+          // months of past chats come in big batches right after connecting: saved in the background, one batch after
+          // the other, so the webhook answers Meta at once and new customer messages are not kept waiting behind them
+          counts.history_queued = (counts.history_queued ?? 0) + change.messages.length;
+          this.historyQueue = this.historyQueue
+            .then(() => this.saveMessages(channel, change))
+            .then((saved) => { if (saved) this.logger.log(`history: ${saved} past messages saved (company ${channel.company_id})`); })
+            .catch((error: unknown) => this.logger.warn(`coexistence history failed: ${error instanceof Error ? error.message : String(error)}`));
+          continue;
+        }
         if (change.field === 'smb_app_state_sync') counts.contacts = (counts.contacts ?? 0) + (await this.saveContacts(channel.company_id, change.contacts));
         else counts[change.field] = (counts[change.field] ?? 0) + (await this.saveMessages(channel, change));
       } catch (error) {
@@ -191,8 +203,11 @@ export class CoexistenceService {
     const echo = change.field === 'smb_message_echoes';
     let saved = 0;
     const touched = new Map<number, number>();
+    const chats = new Map<string, { channelUserId: number; conversationId: number }>();   // one lookup per customer in a batch
     for (const message of change.messages) {
-      const { channelUserId, conversationId } = await this.chatOf(channel.company_id, channel.id, message.customer);
+      let chat = chats.get(message.customer);
+      if (!chat) { chat = await this.chatOf(channel.company_id, channel.id, message.customer); chats.set(message.customer, chat); }
+      const { channelUserId, conversationId } = chat;
       const rows = (await this.dataSource.query(
         `INSERT INTO bot_message (conversation_id, direction, message_type, platform, content, media_url, provider_message_id, source,
                                   delivery_status, whatsapp_channel_id, created_at)
@@ -206,7 +221,7 @@ export class CoexistenceService {
       if (!rows.length) continue;
       saved += 1;
       touched.set(conversationId, Math.max(touched.get(conversationId) ?? 0, message.at));
-      if (echo) {
+      if (echo && !(await this.automaticPhoneMessage(channel.company_id, conversationId, message))) {
         // the owner answered from the phone: the AI bot steps back in this chat (same as a reply from the inbox)
         await this.dataSource.query(`UPDATE bot_channel_user SET manual_mode = TRUE, last_seen_at = NOW() WHERE id = $1`, [channelUserId]);
       }
@@ -216,9 +231,31 @@ export class CoexistenceService {
         `UPDATE bot_conversation SET last_message_at = GREATEST(COALESCE(last_message_at, 'epoch'::timestamp), (to_timestamp($2) AT TIME ZONE 'UTC')) WHERE id = $1`,
         [conversationId, at],
       );
-      this.pusher?.trigger(`company-${channel.company_id}`, 'conversation_updated', { conversation_id: conversationId, inbound: false, message_saved: true, from_phone: echo });
+      // phone echoes: one event per chat (few). History: ONE event for the whole batch below – one event per chat made
+      // every open inbox reload its list hundreds of times while the past chats came in (slow app)
+      if (echo) this.pusher?.trigger(`company-${channel.company_id}`, 'conversation_updated', { conversation_id: conversationId, inbound: false, message_saved: true, from_phone: echo });
+    }
+    if (!echo && touched.size) {
+      this.pusher?.trigger(`company-${channel.company_id}`, 'conversation_updated', { history_import: true, conversations: touched.size, inbound: false });
     }
     return saved;
+  }
+
+  /**
+   * The Business app's own greeting / away message ("Thank you for contacting …!") also comes as a phone echo – it is
+   * not the owner taking over, so the bot keeps answering (Ama Fashion 28 Nov: every new chat went to Manual).
+   */
+  private async automaticPhoneMessage(companyId: number, conversationId: number, message: CoexMessage): Promise<boolean> {
+    const [row] = (await this.dataSource.query(
+      `SELECT (SELECT EXTRACT(EPOCH FROM ((to_timestamp($3) AT TIME ZONE 'UTC') - m.created_at))
+                 FROM bot_message m WHERE m.conversation_id = $2 AND m.direction::text = 'inbound' ORDER BY m.id DESC LIMIT 1) AS after_customer,
+              (SELECT COUNT(DISTINCT m.conversation_id) FROM bot_message m
+                 JOIN bot_conversation c ON c.id = m.conversation_id JOIN bot_channel_user u ON u.id = c.bot_channel_user_id
+                WHERE u.company_id = $1 AND m.source = $4 AND m.conversation_id <> $2 AND m.content = $5
+                  AND m.created_at > NOW() - INTERVAL '30 days') AS same_elsewhere`,
+      [companyId, conversationId, message.at, PHONE_APP_SOURCE, message.content ?? ''],
+    ).catch(() => [])) as Array<{ after_customer: string | null; same_elsewhere: string | number }>;
+    return looksAutomatic(row?.after_customer == null ? null : Number(row.after_customer), Number(row?.same_elsewhere ?? 0), message.content);
   }
 
   /** Names from the phone's contacts – only for customers already in the inbox, and only when we have no real name yet. */
@@ -237,4 +274,14 @@ export class CoexistenceService {
     }
     return updated;
   }
+}
+
+/**
+ * A phone message that a person did not type: sent within 20 seconds of the customer's message (the Business app's
+ * greeting / away message), or the same text already sent from the phone to 2+ other customers (a saved auto reply).
+ */
+export function looksAutomatic(secondsAfterCustomer: number | null, sameTextInOtherChats: number, text: string | null | undefined): boolean {
+  if (!String(text ?? '').trim()) return false;
+  if (secondsAfterCustomer != null && secondsAfterCustomer >= -5 && secondsAfterCustomer <= 20) return true;
+  return sameTextInOtherChats >= 2;
 }
