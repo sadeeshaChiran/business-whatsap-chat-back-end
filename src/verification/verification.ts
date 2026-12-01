@@ -245,7 +245,7 @@ export class VerificationService {
     try {
       await this.authService.login({ email: me.email, password: dto.password });
     } catch {
-      throw new UnauthorizedException('Your password is not correct.');
+      throw new BadRequestException('Your password is not correct.');   // 400, not 401: a wrong password here must not sign the app out
     }
     return this.issue('change_email', `user-${user.id}`, email, 'email', `Use this code to confirm your new email address for ${BrandingService.current().name}.`);
   }

@@ -30,6 +30,8 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     request.user = await this.authService.authenticate(token);
+    const renewed = await this.authService.renewIfOld?.(token);
+    if (renewed) context.switchToHttp().getResponse<{ setHeader?: (name: string, value: string) => void }>().setHeader?.('X-Session-Token', renewed);
 
     const roles = this.reflector.getAllAndOverride<UserRole[] | undefined>(ROLES_KEY, [
       context.getHandler(),

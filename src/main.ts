@@ -73,6 +73,7 @@ async function bootstrap() {
     credentials: false,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    exposedHeaders: ['X-Session-Token'],   // the renewed login token (the app saves it)
     maxAge: 600,
   });
   if (origins === true) logger.warn('CORS allows every origin. Set CORS_ORIGINS / APP_PUBLIC_URL in production.');
