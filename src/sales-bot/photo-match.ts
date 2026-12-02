@@ -92,31 +92,80 @@ const COLOUR_MAX = 30;
 const SURE = 85;
 const CLOSE = 60;
 
-const bitsDiffer = (a: string, b: string) => {
-  let x = BigInt(`0x${a || '0'}`) ^ BigInt(`0x${b || '0'}`);
+/**
+ * Fingerprints are compared thousands of times per customer photo (every photo of every product), so this must be
+ * cheap: hex → 32-bit words once (cached), then a plain popcount. (The old BigInt bit-by-bit loop used most of the
+ * server's CPU for shops with many products.)
+ */
+const MAX_CACHE = 200_000;
+const wordCache = new Map<string, Uint32Array>();
+const hexWords = (hex: string): Uint32Array => {
+  const hit = wordCache.get(hex);
+  if (hit) return hit;
+  const key = String(hex || '').toLowerCase().replace(/^0x/, '') || '0';
+  const padded = key.padStart(Math.ceil(key.length / 8) * 8, '0');
+  const out = new Uint32Array(padded.length / 8);
+  // word 0 = the lowest 32 bits, so numbers of different lengths line up like the BigInt version did
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(padded.slice(padded.length - 8 * (i + 1), padded.length - 8 * i), 16) >>> 0;
+  if (wordCache.size >= MAX_CACHE) wordCache.clear();
+  wordCache.set(hex, out);
+  return out;
+};
+const popcount32 = (v: number) => {
+  v -= (v >>> 1) & 0x55555555;
+  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+  return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+};
+export const bitsDiffer = (a: string, b: string) => {
+  const x = hexWords(a);
+  const y = hexWords(b);
   let n = 0;
-  while (x) { n += Number(x & 1n); x >>= 1n; }
+  for (let i = 0, len = Math.max(x.length, y.length); i < len; i++) n += popcount32(((x[i] ?? 0) ^ (y[i] ?? 0)) >>> 0);
   return n;
+};
+const colourCache = new Map<string, Buffer>();
+const colourBytes = (hex: string): Buffer => {
+  const key = hex || '';
+  const hit = colourCache.get(key);
+  if (hit) return hit;
+  const buffer = Buffer.from(key, 'hex');
+  if (colourCache.size >= MAX_CACHE) colourCache.clear();
+  colourCache.set(key, buffer);
+  return buffer;
 };
 /** Mean of the 8 most different cells of the 8×8 colour grid (0-255) – same as colour_distance in the sales bot. */
 export const colourDiff = (a: string, b: string) => {
-  const x = Buffer.from(a || '', 'hex');
-  const y = Buffer.from(b || '', 'hex');
+  const x = colourBytes(a);
+  const y = colourBytes(b);
   if (!x.length || x.length !== y.length || x.length % 3) return 255;
-  const cells: number[] = [];
-  for (let i = 0; i < x.length; i += 3) cells.push((Math.abs(x[i] - y[i]) + Math.abs(x[i + 1] - y[i + 1]) + Math.abs(x[i + 2] - y[i + 2])) / 3);
-  cells.sort((m, n) => n - m);
-  const top = cells.slice(0, 8);
-  return top.reduce((sum, v) => sum + v, 0) / top.length;
+  // the 8 largest cells, kept in a small sorted list (no array of 64 + sort per pair)
+  const top = [-1, -1, -1, -1, -1, -1, -1, -1];
+  const keep = Math.min(8, x.length / 3);
+  for (let i = 0; i < x.length; i += 3) {
+    const v = (Math.abs(x[i] - y[i]) + Math.abs(x[i + 1] - y[i + 1]) + Math.abs(x[i + 2] - y[i + 2])) / 3;
+    if (v <= top[keep - 1]) continue;
+    let j = keep - 1;
+    while (j > 0 && top[j - 1] < v) { top[j] = top[j - 1]; j--; }
+    top[j] = v;
+  }
+  let sum = 0;
+  for (let i = 0; i < keep; i++) sum += top[i];
+  return sum / keep;
 };
 
-/** How far apart two photos are: shape (0-64) and colour (0-255). */
-export function photoDistance(product: Hash[], customer: Hash[]): { shape: number; colour: number } {
+/**
+ * How far apart two photos are: shape (0-64) and colour (0-255).
+ * colourUpTo: the colour is only worked out when the shape is this close (the caller ignores it otherwise) – saves time.
+ */
+export function photoDistance(product: Hash[], customer: Hash[], colourUpTo = 64): { shape: number; colour: number } {
   let best = { shape: 64, colour: 255 };
   for (const a of product) {
     for (const b of customer) {
-      const shape = Math.max(bitsDiffer(a.p, b.p), bitsDiffer(a.d, b.d));
+      const p = bitsDiffer(a.p, b.p);
+      if (p > best.shape + 4) continue;   // cannot win – skip the second hash and the colour
+      const shape = Math.max(p, bitsDiffer(a.d, b.d));
       if (shape > best.shape + 4) continue;
+      if (shape > colourUpTo) { if (shape < best.shape) best = { shape, colour: 255 }; continue; }
       const colour = colourDiff(a.c, b.c);
       if (shape < best.shape || (shape === best.shape && colour < best.colour)) best = { shape, colour };
     }
@@ -205,11 +254,29 @@ export class PhotoMatchService {
         { images: [{ image_b64: media.data_b64, mime_type: media.mime_type }], customer: true }).catch(() => null);
       customerHashes = printed?.hashes?.[0] ?? [];
     }
+    // every product photo is compared with the customer photo ONCE; the steps below reuse the result
+    const nearestShape = new Map<number, number>();
+    const nearOf = (product: Product) => {
+      const id = Number(product.id);
+      let near = nearestShape.get(id);
+      if (near === undefined) {
+        near = customerHashes.length
+          ? Math.min(64, ...(product.image_hashes ?? []).map((photo) => photoDistance(photo.hashes ?? [], customerHashes, -1).shape))
+          : 64;
+        nearestShape.set(id, near);
+      }
+      return near;
+    };
     const exact: Array<{ product: Product; url: string; shape: number; colour: number }> = [];
-    for (const product of withPhotos) {
-      for (const photo of product.image_hashes ?? []) {
-        const distance = photoDistance(photo.hashes ?? [], customerHashes);
-        if (distance.shape <= SHAPE_MAX && distance.colour <= COLOUR_MAX) exact.push({ product, url: photo.url, ...distance });
+    if (customerHashes.length) {
+      for (const product of withPhotos) {
+        let near = 64;
+        for (const photo of product.image_hashes ?? []) {
+          const distance = photoDistance(photo.hashes ?? [], customerHashes, SHAPE_MAX);
+          near = Math.min(near, distance.shape);
+          if (distance.shape <= SHAPE_MAX && distance.colour <= COLOUR_MAX) exact.push({ product, url: photo.url, ...distance });
+        }
+        nearestShape.set(Number(product.id), near);
       }
     }
     if (exact.length) {
@@ -231,7 +298,7 @@ export class PhotoMatchService {
       '/photos/analyze', { image_b64: media.data_b64, mime_type: media.mime_type });
     if (analyzed.usage) usage.push(analyzed.usage);
     const analysis = analyzed.analysis;
-    if (!customerHashes.length) customerHashes = analyzed.hashes ?? [];
+    if (!customerHashes.length) { customerHashes = analyzed.hashes ?? []; nearestShape.clear(); }
     const base = { item: analysis.item, description: analysis.description };
     if (!analysis.is_product) return { match: { status: 'not_product', method: 'ai', ...base, products: [] }, usage };
     // our own ad / poster: the item code, name and price written on it (works for products without a photo too)
@@ -253,14 +320,14 @@ export class PhotoMatchService {
     const ranked = withPhotos.map((product) => {
       const text = [product.name, product.brand, product.brand, product.category?.name, String(product.description ?? '').slice(0, 300), product.image_notes,
         productOptions(product).map(variantLabel).join(' ')].join(' ');
-      const near = Math.min(64, ...(product.image_hashes ?? []).map((photo) => photoDistance(photo.hashes ?? [], customerHashes).shape));
+      const near = nearOf(product);
       return { product, score: wordScore(analysis, text) + (near <= 16 ? 4 : 0) };
     }).sort((a, b) => b.score - a.score);
     let candidates = ranked.filter((r) => r.score > 0).slice(0, 6);
     // products whose photos LOOK closest (fingerprint shape), even without a shared word: a cropped / compressed /
     // re-photographed shop photo, or a product with a short name ("Tolo Car (888)") the words cannot find
     const lookAlike = withPhotos
-      .map((product) => ({ product, near: Math.min(64, ...(product.image_hashes ?? []).map((photo) => photoDistance(photo.hashes ?? [], customerHashes).shape)) }))
+      .map((product) => ({ product, near: nearOf(product) }))
       .filter((r) => r.near <= 22)
       .sort((a, b) => a.near - b.near)
       .slice(0, 3);
