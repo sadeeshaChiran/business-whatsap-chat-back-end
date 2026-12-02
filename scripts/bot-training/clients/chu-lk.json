@@ -79,6 +79,10 @@
       "text": "Delivery goes by the total weight: Rs 350 for the first 1 kg and Rs 200 for each extra kg (part of a kg = 1 kg). The system adds the exact fee to the order summary - never calculate a different fee. Delivery usually takes 2 to 5 days (90% of orders arrive in 1 to 2 days). Near Panadura customers can also buy at our branches."
     },
     {
+      "title": "Branches – address and location",
+      "text": "When she asks where the shop / branches are, for the address, location, map, 'kohenda', 'branch eka koheda', 'location eka ewanna', or says she will come to a branch: send the address WITH the Google Maps links – this message exactly (letter for letter, same lines):\n📍 Chu.lk branches 3ක් තියෙනවා – පානදුර:\n\n🏥 Hospital Road branch\nhttps://maps.app.goo.gl/Xiy8swUcncwK6wpbA\n\n🏬 Panadura Town branch\nhttps://maps.app.goo.gl/jVQYwUn667TvJuim6\n\n🏪 Wakada branch\nhttps://maps.app.goo.gl/PZCwTmUan6JBus3A8\n\n🏢 Head office: No. 434, Madawella Road, Morawinna, Panadura\n📞 078 1220 220\nShe asks about ONE branch → send only that branch's line and its link (plus the phone line). English / Tamil customers: same lines, translate only the first line. Never invent a street address for a branch – only the head office address above is known. Opening hours as in the FAQ."
+    },
+    {
       "title": "Photos",
       "text": "When the customer asks, send the product photos (official and real photos). If an item has no photo in the system, say kindly that our team will send one and hand over."
     },
@@ -187,12 +191,16 @@
     {
       "customer": "Pampers diaper M thiyenawada?",
       "reply": "Pampers දැනට අපේ list එකේ නැති වුණත්, M size එකට Kimrox Baby Pant (M) 20 Pcs Rs 1,450 සහ Carewell Baby Pants (M) 30 Pcs Rs 1,610 තියෙනවා. මේ දෙකම ගොඩක් අම්මලා ගන්නවා."
+    },
+    {
+      "customer": "branch eka koheda? location eka ewanna",
+      "reply": "📍 Chu.lk branches 3ක් තියෙනවා – පානදුර:\n\n🏥 Hospital Road branch\nhttps://maps.app.goo.gl/Xiy8swUcncwK6wpbA\n\n🏬 Panadura Town branch\nhttps://maps.app.goo.gl/jVQYwUn667TvJuim6\n\n🏪 Wakada branch\nhttps://maps.app.goo.gl/PZCwTmUan6JBus3A8\n\n🏢 Head office: No. 434, Madawella Road, Morawinna, Panadura\n📞 078 1220 220"
     }
   ],
   "faqs": [
     {
       "question": "Where are your shops?",
-      "answer": "3 branches in Panadura: Hospital Road, Panadura Town and Wakada. Head office: No. 434, Madawella Road, Morawinna, Panadura."
+      "answer": "3 branches in Panadura – Hospital Road https://maps.app.goo.gl/Xiy8swUcncwK6wpbA | Panadura Town https://maps.app.goo.gl/jVQYwUn667TvJuim6 | Wakada https://maps.app.goo.gl/PZCwTmUan6JBus3A8. Head office: No. 434, Madawella Road, Morawinna, Panadura. Phone 078 1220 220."
     },
     {
       "question": "What are your opening hours?",
@@ -200,7 +208,7 @@
     },
     {
       "question": "What is your phone number?",
-      "answer": "Hotline 072 508 6953, or message us here."
+      "answer": "Call 078 1220 220 (WhatsApp hotline 072 508 6953), or message us here."
     },
     {
       "question": "How do I order?",
@@ -272,7 +280,7 @@
     },
     {
       "question": "Is the price the same in the shop?",
-      "answer": "These are our online prices. For shop prices visit a branch or call 072 508 6953."
+      "answer": "These are our online prices. For shop prices visit a branch or call 078 1220 220."
     },
     {
       "question": "Can I change or cancel my order?",
@@ -714,6 +722,30 @@
           "husband"
         ],
         "order": false
+      }
+    },
+    {
+      "name": "branch location with map links",
+      "send": [
+        "oyalage shop eka koheda thiyenne? location eka ewanna"
+      ],
+      "expect": {
+        "contains_all": [
+          "maps.app.goo.gl",
+          "078 1220 220"
+        ],
+        "order": false
+      }
+    },
+    {
+      "name": "contact number",
+      "send": [
+        "contact number eka denna"
+      ],
+      "expect": {
+        "contains_any": [
+          "078 1220 220"
+        ]
       }
     }
   ],
