@@ -383,6 +383,7 @@ export class SalesBotContextService {
       else faqs.push(entry);
     }
 
+    const visibleIds = new Set(products.map((p) => p.id));
     return {
       company: {
         id: companyId,
@@ -399,7 +400,8 @@ export class SalesBotContextService {
         bot_name: settings.bot_name,
       },
       products: products.map((product) => {
-        const row = this.toContextProduct(product, new Set(products.map((p) => p.id)));
+        // one Set for all products (was rebuilt per product: thousands of products → millions of steps per message)
+        const row = this.toContextProduct(product, visibleIds);
         if (products.length <= LONG_TEXT_LIMIT) return row;
         return { ...row, description: row.description.slice(0, 250), selling_points: row.selling_points.slice(0, 200) };
       }),
