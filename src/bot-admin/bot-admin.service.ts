@@ -148,7 +148,7 @@ export function followUpView(conversation: BotConversation) {
  */
 /** Orders page query (all optional; `page` switches the answer to { items, total, page, size, counts }). */
 export type NoteListQuery = { page?: string; size?: string; q?: string; status?: string; author?: string; agent?: string; from?: string; to?: string };
-export type OrderListQuery = { page?: string; size?: string; q?: string; status?: string; agent?: string; from?: string; to?: string };
+export type OrderListQuery = { page?: string; size?: string; q?: string; status?: string; agent?: string; from?: string; to?: string; by?: string; made_by?: string };
 
 export function chatSearch(search?: string | null): { text: string; digits: string | null } | null {
   const term = String(search ?? '').trim().slice(0, 60);
@@ -395,7 +395,8 @@ export class BotAdminService {
 
   private readonly defaultStatusTemplates: Record<BotOrderStatus, string> = {
     Pending: 'Your order  is pending.',
-    Confirmed: 'Your order  has been confirmed.',
+    Waiting: 'Your order  is waiting – we will update you soon.',
+    Confirmed: 'Your order  has been confirmed by {agentName}.',
     Processing: 'Your order  is being processed.',
     Shipped: 'Your order  has been shipped.',
     Delivered: 'Your order  has been delivered.',
@@ -3871,7 +3872,7 @@ export class BotAdminService {
     scope?: { sql: string; params: Record<string, unknown> }) {
     const page = Math.max(1, Math.floor(Number(query.page) || 1));
     const size = Math.min(100, Math.max(10, Math.floor(Number(query.size) || 25)));
-    const statuses = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
+    const statuses = ['Pending', 'Waiting', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
     const base = () => {
       const qb = this.orderRepository.createQueryBuilder('o')
         .leftJoin('o.channelUser', 'channelUser')
@@ -3889,6 +3890,17 @@ export class BotAdminService {
             ${find.digits ? `OR regexp_replace(COALESCE(o.customer_phone, ''), '[^0-9]', '', 'g') LIKE :findDigits OR channelUser.external_user_id LIKE :findDigits` : ''})`,
         { findText: find.text, findDigits: find.digits });
       }
+      // who changed the status: by=bot | <user id> (with a status: who confirmed / cancelled it)
+      const by = String(query.by ?? '').trim();
+      const byStatus = statuses.includes(String(query.status)) ? String(query.status) : null;
+      if (by === 'bot' || /^\d+$/.test(by)) {
+        qb.andWhere(`EXISTS (SELECT 1 FROM bot_order_status_history h WHERE h.order_id = "o"."id"
+            ${byStatus ? 'AND CAST(h.status AS TEXT) = :byStatus' : ''}
+            AND ${by === 'bot' ? "h.changed_by_user_id IS NULL AND h.changed_by_name = 'Bot'" : 'h.changed_by_user_id = :byUser'})`,
+          { byStatus, byUser: by === 'bot' ? null : Number(by) });
+      }
+      // who made the order: bot / agent / admin
+      if (['bot', 'agent', 'admin'].includes(String(query.made_by))) qb.andWhere('o.created_by = :madeBy', { madeBy: String(query.made_by) });
       const agent = String(query.agent ?? '').trim();
       if (agent === 'none') qb.andWhere('o.agent_id IS NULL');
       else if (/^\d+$/.test(agent)) qb.andWhere('o.agent_id = :filterAgent', { filterAgent: Number(agent) });
@@ -4119,19 +4131,30 @@ export class BotAdminService {
     id: number,
     payload: UpdateOrderStatusDto,
   ) {
+    const note = String(payload.note ?? '').trim();
+    // a person cancelling must say why (the team and the owner see it on the order)
+    if (payload.status === 'Cancelled' && !note) throw new BadRequestException('Write why the order is cancelled.');
     const order = await this.findOrderForActor(user, id, ['channelUser', 'items']);
     const before = order.status;
     order.status = payload.status;
+    const actor = await this.userRepository.findOne({ where: { id: Number(user.id) } });
+    const actorName = (actor?.name || '').trim() || `User #${user.id}`;
+    if (payload.status === 'Cancelled') {
+      order.admin_note = [order.admin_note?.trim(), `❌ Cancelled by ${actorName}: ${note}`].filter(Boolean).join('\n').slice(0, 2000);
+    }
     const saved = await this.orderRepository.save(order);
     if (before !== saved.status) await this.stock?.syncOrderSafe(saved.id);
     await this.activity?.log(user, { action: 'order_status', entity: 'order', entity_id: saved.id,
       summary: `Order #${orderNo(saved)}: status ${before} → ${saved.status}`, details: { from: before, to: saved.status } });
-    const message = await this.renderOrderStatusMessage(user.company_id, saved);
+    const message = await this.renderOrderStatusMessage(user.company_id, saved, actorName);
     await this.orderStatusHistoryRepository.save(
       this.orderStatusHistoryRepository.create({
         order_id: saved.id,
         status: saved.status,
         message,
+        changed_by_user_id: Number(user.id) || null,
+        changed_by_name: actorName.slice(0, 120),
+        note: note || null,
       }),
     );
     if (payload.notify_customer !== false) await this.sendCustomerMessage(user.company_id, saved.channelUser, message);
@@ -4169,7 +4192,7 @@ export class BotAdminService {
     return this.orderStatusTemplateRepository.save(template);
   }
 
-  private async renderOrderStatusMessage(companyId: number, order: BotOrder) {
+  private async renderOrderStatusMessage(companyId: number, order: BotOrder, agentName?: string) {
     const template = await this.orderStatusTemplateRepository.findOne({
       where: { company_id: companyId, status: order.status },
     });
@@ -4179,7 +4202,9 @@ export class BotAdminService {
       .replace(/\{status\}/g, order.status)
       .replace(/\{total\}/g, String(order.total_amount))
       .replace(/\{customerName\}/g, order.customer_name || 'customer')
-      .replace(/\{invoiceUrl\}/g, order.invoice_url || '');
+      .replace(/\{invoiceUrl\}/g, order.invoice_url || '')
+      // the team member who changed the status (e.g. "Confirmed by {agentName}")
+      .replace(/\{agentName\}/g, agentName || 'our team');
   }
 
   private async sendWhatsappStatusMessage(
@@ -4754,7 +4779,7 @@ export class BotAdminService {
     }
     return this.orderRepository.find({
       where: { company_id: companyId, bot_channel_user_id: channelUserId },
-      relations: ['items'],
+      relations: ['items', 'statusHistory'],
       order: { created_at: 'DESC' },
       take: 20,
     });

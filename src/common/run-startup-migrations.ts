@@ -95,6 +95,8 @@ const MIGRATION_FILES = [
   'supabase_order_numbers.sql',
   'supabase_training_files.sql',
   'supabase_comment_ref.sql',
+  // after the order tables exist (fresh installs too)
+  'supabase_order_waiting_status.sql',
 ] as const;
 
 function migrationDir(): string | null {
@@ -102,7 +104,7 @@ function migrationDir(): string | null {
     resolve(process.cwd(), 'migrations'),
     resolve(__dirname, '../../migrations'),
     resolve(__dirname, '../../../migrations'),
-  ];
+];
 
   for (const dir of candidates) {
     if (existsSync(dir)) {

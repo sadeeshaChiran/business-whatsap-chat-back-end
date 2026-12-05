@@ -195,7 +195,9 @@ export class CrmService implements OnModuleInit, OnModuleDestroy {
           LEFT JOIN app_user ow ON ow.id = cc.owner_user_id
           LEFT JOIN app_user ag ON ag.id = cv.assigned_agent_id
          WHERE cu.company_id = $1 AND ($6::int IS NULL OR ${CrmService.MINE.replace(/\$AGENT/g, '$6')})
-           AND ($7::int IS NULL OR ($7 = 0 AND cc.owner_user_id IS NULL) OR cc.owner_user_id = $7)
+           -- "agent" filter: the contact's CRM owner OR the agent of the customer's chat (most contacts only have the chat agent)
+           AND ($7::int IS NULL OR ($7 = 0 AND cc.owner_user_id IS NULL AND cv.assigned_agent_id IS NULL)
+                OR cc.owner_user_id = $7 OR CAST(cv.assigned_agent_id AS INTEGER) = $7)
       )
       SELECT *, COUNT(*) OVER() AS total_count FROM base
        WHERE ($2 = '' OR LOWER(name) LIKE '%' || $2 || '%' OR external_user_id LIKE '%' || $2 || '%' OR LOWER(COALESCE(email, '')) LIKE '%' || $2 || '%')

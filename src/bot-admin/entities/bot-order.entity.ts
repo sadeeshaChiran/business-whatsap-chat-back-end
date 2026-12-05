@@ -14,6 +14,7 @@ import { BotOrderStatusHistory } from './bot-order-status-history.entity';
 
 export type BotOrderStatus =
   | 'Pending'
+  | 'Waiting'
   | 'Confirmed'
   | 'Processing'
   | 'Shipped'
@@ -44,7 +45,7 @@ export class BotOrder {
   @Column({ type: 'text', nullable: true })
   address: string | null;
 
-  @Column({ type: 'enum', enum: ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'], default: 'Pending' })
+  @Column({ type: 'enum', enum: ['Pending', 'Waiting', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'], default: 'Pending' })
   status: BotOrderStatus;
 
   @Column({ type: 'decimal', precision: 12, scale: 2, default: 0 })

@@ -10,7 +10,7 @@ export class BotOrderStatusTemplate {
   @Column({ type: 'int' })
   company_id: number;
 
-  @Column({ type: 'enum', enum: ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] })
+  @Column({ type: 'enum', enum: ['Pending', 'Waiting', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] })
   status: BotOrderStatus;
 
   @Column({ type: 'text' })

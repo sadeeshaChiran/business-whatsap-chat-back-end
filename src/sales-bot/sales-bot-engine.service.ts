@@ -2153,7 +2153,7 @@ export class SalesBotEngineService implements OnModuleInit {
       ...(phone.replace(/\D/g, '').length >= 9 ? { customer_phone: phone } : {}),
     });
     await this.orderHistoryRepository.save(this.orderHistoryRepository.create({
-      order_id: order.id, status: 'Pending', message: `Order changed by the customer in chat (sales bot): ${request}`,
+      order_id: order.id, status: 'Pending', message: `Order changed by the customer in chat (sales bot): ${request}`, changed_by_user_id: null, changed_by_name: 'Bot',
     }));
     await this.stock?.syncOrderSafe(order.id);
     await this.appendOrderNote(order.id, `✏️ Customer order එක වෙනස් කළා: ${request}`);
@@ -2178,7 +2178,10 @@ export class SalesBotEngineService implements OnModuleInit {
       await this.orderRepository.update(order.id, { status: 'Cancelled' });
       await this.orderHistoryRepository.save(this.orderHistoryRepository.create({
         order_id: order.id, status: 'Cancelled', message: `Cancelled by the customer in chat (sales bot): ${reason}`,
+        changed_by_user_id: null, changed_by_name: 'Bot', note: `Customer cancelled in chat: ${reason}`.slice(0, 1000),
       }));
+      // the team sees it in Customer notes too
+      await this.saveBotNote(companyId, channelUser.id, `❌ Order #${orderNo(order)} cancel කළා (customer chat එකේ ඉල්ලුවා – bot cancel කළා): ${reason}`);
       await this.stock?.syncOrderSafe(order.id);
       await this.appendOrderNote(order.id, `❌ Customer order එක cancel කළා: ${reason}`);
       await this.notifyTeam(companyId, 'order_cancelled', 'MEDIUM', `Order #${orderNo(order)} cancelled by the customer`, `${who}: ${reason}`, conversation.id, order.id);
@@ -2186,6 +2189,7 @@ export class SalesBotEngineService implements OnModuleInit {
       return { intent: 'cancelled' };
     }
     await this.appendOrderNote(order.id, `🔔 Customer order එක cancel කරන්න ඉල්ලුවා: ${reason}`);
+    await this.saveBotNote(companyId, channelUser.id, `🔔 Order #${orderNo(order)} (${order.status}) cancel කරන්න customer ඉල්ලුවා: ${reason} – check කරලා cancel / keep කරන්න.`);
     await this.notifyTeam(companyId, 'cancel_request', 'HIGH', `Cancellation request for order #${orderNo(order)} (${order.status})`, `${who}: ${reason}`, conversation.id, order.id);
     return order.status === 'Shipped'
       ? { intent: 'cancel_request', handoff: `Order #${orderNo(order)} already shipped – customer wants to cancel: ${reason}` }
@@ -2480,7 +2484,7 @@ export class SalesBotEngineService implements OnModuleInit {
       }));
     }
     await this.orderHistoryRepository.save(this.orderHistoryRepository.create({
-      order_id: saved.id, status: 'Pending', message: 'Order confirmed by the customer in chat (sales bot).',
+      order_id: saved.id, status: 'Pending', message: 'Order confirmed by the customer in chat (sales bot).', changed_by_user_id: null, changed_by_name: 'Bot',
     }));
     await this.stock?.syncOrderSafe(saved.id);
     if (name && (!channelUser.display_name || channelUser.display_name === channelUser.external_user_id)) {
