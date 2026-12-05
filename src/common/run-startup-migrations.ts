@@ -16,6 +16,7 @@ const MIGRATION_FILES = [
   'supabase_agent_accept_sticky.sql',
   'supabase_agent_cover.sql',
   'supabase_whatsapp_channel_history.sql',
+  'supabase_chat_quick_replies.sql',
   'supabase_agent_routing_company_settings.sql',
   'supabase_whatsapp_provider.sql',
   'supabase_whatsapp_meta_verify_token.sql',

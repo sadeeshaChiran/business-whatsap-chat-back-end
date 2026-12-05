@@ -606,6 +606,22 @@ export class BotAdminController {
     return this.botAdminService.setCustomerNotesChecked(user, Array.isArray(payload?.ids) ? payload.ids : [], payload?.checked !== false);
   }
 
+  /** Quick replies for the chat box (every team member reads and adds; edit / delete: the owner, or who wrote it) */
+  @Get('quick-replies')
+  getQuickReplies(@CurrentUser() user: AuthenticatedUser) {
+    return this.botAdminService.getQuickReplies(user);
+  }
+
+  @Post('quick-replies')
+  saveQuickReply(@CurrentUser() user: AuthenticatedUser, @Body() payload: { id?: number; shortcut?: string; text?: string }) {
+    return this.botAdminService.saveQuickReply(user, payload ?? {});
+  }
+
+  @Delete('quick-replies/:id')
+  deleteQuickReply(@CurrentUser() user: AuthenticatedUser, @Param('id', ParseIntPipe) id: number) {
+    return this.botAdminService.deleteQuickReply(user, id);
+  }
+
   /** Menu badges: { chats, notes, orders } */
   @Get('badges')
   getBadges(@CurrentUser() user: AuthenticatedUser) {
