@@ -51,7 +51,7 @@ import { SalesBotAdminService } from '../sales-bot/sales-bot-admin.service';
 import { BOT_BOOKING_STATUSES } from '../sales-bot/entities/bot-booking.entity';
 import { StockService } from '../reports/stock';
 
-export const ORDER_STATUSES = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] as const;
+export const ORDER_STATUSES = ['Pending', 'Waiting', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] as const;
 export const WEBHOOK_EVENTS = ['order.created', 'order.status_changed', 'booking.created', 'booking.status_changed'] as const;
 const TEST_CUSTOMER = '999%';
 
@@ -243,6 +243,11 @@ export class OpenApiViews {
     const items = await this.db.query(`
       SELECT i.order_id, i.product_id, p.sku, i.product_name, i.variant_text, i.quantity, i.unit_price, i.total_price
         FROM bot_order_item i LEFT JOIN product p ON p.id = i.product_id WHERE i.order_id = ANY($1) ORDER BY i.id`, [ids]);
+    // the last status change: who did it (a team member's name or "Bot") and why (a cancel has a reason)
+    const changes: Array<{ order_id: number; status: string; changed_by_name: string | null; changed_by_user_id: number | null; note: string | null; created_at: string }> = await this.db.query(`
+      SELECT DISTINCT ON (h.order_id) h.order_id, h.status::text AS status, h.changed_by_name, h.changed_by_user_id, h.note, h.created_at
+        FROM bot_order_status_history h WHERE h.order_id = ANY($1) ORDER BY h.order_id, h.id DESC`, [ids]).catch(() => []);
+    const lastChange = new Map(changes.map((c) => [Number(c.order_id), c]));
     const byOrder = new Map<number, unknown[]>();
     for (const i of items) {
       const list = byOrder.get(Number(i.order_id)) ?? [];
@@ -256,6 +261,11 @@ export class OpenApiViews {
       payment_method: o.payment_method || null, delivery_fee: money(o.delivery_fee), total: money(o.total_amount),
       weight_kg: money(o.total_weight_kg), note: o.admin_note || null, invoice_url: o.invoice_url || null,
       items: byOrder.get(Number(o.id)) ?? [], created_at: o.created_at, updated_at: o.updated_at,
+      // e.g. { status: "Confirmed", by: "Dewmini", by_user_id: 72 } · a cancel: { status: "Cancelled", by: "Bot", reason: "…" }
+      status_changed: (() => {
+        const c = lastChange.get(Number(o.id));
+        return c ? { status: c.status, by: c.changed_by_name || (c.changed_by_user_id ? `User #${c.changed_by_user_id}` : 'System'), by_user_id: c.changed_by_user_id ?? null, reason: c.note || null, at: c.created_at } : null;
+      })(),
     }]));
     return ids.map((id) => view.get(id)).filter(Boolean);
   }

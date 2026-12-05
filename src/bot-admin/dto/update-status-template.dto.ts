@@ -2,7 +2,7 @@ import { IsIn, IsString, MinLength } from 'class-validator';
 import type { BotOrderStatus } from '../entities/bot-order.entity';
 
 export class UpdateStatusTemplateDto {
-  @IsIn(['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'])
+  @IsIn(['Pending', 'Waiting', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'])
   status: BotOrderStatus;
 
   @IsString()
