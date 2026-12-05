@@ -1506,10 +1506,7 @@ export class SalesBotEngineService implements OnModuleInit {
         lead.location ? `ප්‍රදේශය: ${lead.location}` : '', lead.contact_time ? `කතා කරන්න හොඳ වෙලාව: ${lead.contact_time}` : '',
         lead.customer_name ? `නම: ${lead.customer_name}` : '', lead.notes ? `සටහන: ${lead.notes}` : '',
       ].filter(Boolean);
-      await this.noteRepository.save(this.noteRepository.create({
-        company_id: companyId, bot_channel_user_id: channelUser.id, content: lines.join('\n'),
-        created_by_user_id: null, created_by_name: 'Sales bot',
-      }));
+      await this.saveBotNote(companyId, channelUser.id, lines.join('\n'));
       await this.advanceLead(conversation.id, 'qualified', {
         need: lead.need, budget: lead.budget, location: lead.location, contact_time: lead.contact_time, name: lead.customer_name,
       });
@@ -2050,6 +2047,33 @@ export class SalesBotEngineService implements OnModuleInit {
     });
   }
 
+  /**
+   * A Sales bot note for the customer – but not the same note again: the bot often hands the same chat over (or gets
+   * the same special note) several times in a few minutes, and the team then saw the note twice / three times.
+   * The same text for the same customer within 24 hours is skipped.
+   */
+  async saveBotNote(companyId: number, channelUserId: number, content: string): Promise<boolean> {
+    const text = content.trim();
+    if (!text) return false;
+    let same: unknown = null;
+    try {
+      [same] = await this.noteRepository.query(
+        `SELECT 1 FROM bot_customer_note
+          WHERE company_id = $1 AND bot_channel_user_id = $2 AND created_by_user_id IS NULL AND content = $3
+            AND created_at >= NOW() - INTERVAL '24 hours' LIMIT 1`,
+        [companyId, channelUserId, text],
+      );
+    } catch {
+      same = null; // could not check: save it (a note too many is better than a lost one)
+    }
+    if (same) return false;
+    await this.noteRepository.save(this.noteRepository.create({
+      company_id: companyId, bot_channel_user_id: channelUserId, content: text,
+      created_by_user_id: null, created_by_name: 'Sales bot',
+    }));
+    return true;
+  }
+
   private async handleSpecialNote(companyId: number, conversation: BotConversation, channelUser: BotChannelUser,
     note: { text: string; about?: 'order' | 'customer' }, savedOrderId: number | null, session: BotSession, who: string) {
     if (note.about === 'order') {
@@ -2066,10 +2090,7 @@ export class SalesBotEngineService implements OnModuleInit {
         return;
       }
     }
-    await this.noteRepository.save(this.noteRepository.create({
-      company_id: companyId, bot_channel_user_id: channelUser.id, content: `📝 Customer ගේ විශේෂ සටහන: ${note.text}`,
-      created_by_user_id: null, created_by_name: 'Sales bot',
-    }));
+    await this.saveBotNote(companyId, channelUser.id, `📝 Customer ගේ විශේෂ සටහන: ${note.text}`);
     await this.notifyTeam(companyId, 'special_note', 'MEDIUM', `Special note from ${who}`, note.text, conversation.id);
   }
 
@@ -2507,10 +2528,7 @@ export class SalesBotEngineService implements OnModuleInit {
     // the Client note is in Sinhala (the shop team reads it); the notification title keeps the English label
     const label = reason === 'order_check' ? 'Order needs a check' : reason === 'bot_error' ? 'Bot could not reply' : 'Customer needs a person';
     const noteLabel = reason === 'order_check' ? 'Order එක check කරන්න ඕනේ' : reason === 'bot_error' ? 'Bot එකට reply කරන්න බැරි වුණා' : 'Customer ට කෙනෙක් කතා කරන්න ඕනේ';
-    await this.noteRepository.save(this.noteRepository.create({
-      company_id: companyId, bot_channel_user_id: channelUser.id, content: `🙋 ${noteLabel}: ${note}`,
-      created_by_user_id: null, created_by_name: 'Sales bot',
-    }));
+    await this.saveBotNote(companyId, channelUser.id, `🙋 ${noteLabel}: ${note}`);
     await this.notifyTeam(companyId, 'handoff', 'HIGH', `${label} – ${channelUser.display_name || channelUser.external_user_id}`,
       `${note}${settings.bot_off_on_handoff ? ' (bot switched off for this customer)' : ' (bot keeps replying)'}`, conversation.id);
     await this.conversationRepository.update(conversation.id, { queue_reason: reason, queue_note: note.slice(0, 500) });

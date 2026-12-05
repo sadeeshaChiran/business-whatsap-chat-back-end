@@ -422,7 +422,9 @@ export class SocialService implements OnModuleInit, OnModuleDestroy {
       await this.dataSource.query(`UPDATE social_comment SET private_reply = $2, private_replied_at = NOW(), updated_at = NOW() WHERE id = $1`, [id, text]);
       if (sent?.recipient_id) {
         const post = await this.withPost(companyId, c).catch(() => c);
-        await this.saveToInbox(companyId, c.platform === 'instagram' ? 'instagram' : 'messenger', sender, String(sent.recipient_id),
+        // Instagram DMs are stored under the Instagram account id – use the same one so the customer stays one chat
+        const inboxAccount = c.platform === 'instagram' ? String(page.instagram_business_account_id) : sender;
+        await this.saveToInbox(companyId, c.platform === 'instagram' ? 'instagram' : 'messenger', inboxAccount, String(sent.recipient_id),
           c.author_name ?? '', text, sent.message_id ?? null, { comment: String(c.message ?? ''), post_text: String(post.post_text ?? ''), post_link: post.post_link ?? null, comment_id: String(c.comment_id ?? '') }).catch((error: unknown) =>
           this.logger.warn(`private reply ${id} → inbox: ${error instanceof Error ? error.message : String(error)}`));
       }
@@ -495,7 +497,8 @@ export class SocialService implements OnModuleInit, OnModuleDestroy {
   private async saveToInbox(companyId: number, platform: 'messenger' | 'instagram', accountId: string, customerId: string, name: string, text: string, mid: string | null,
     origin?: { comment: string; post_text: string; post_link: string | null; comment_id?: string }) {
     let [user] = await this.dataSource.query(
-      `SELECT id FROM bot_channel_user WHERE company_id = $1 AND platform = $2 AND source_account_id = $3 AND external_user_id = $4 LIMIT 1`,
+      `SELECT id FROM bot_channel_user WHERE company_id = $1 AND platform = $2 AND external_user_id = $4
+        ORDER BY (source_account_id = $3) DESC, id ASC LIMIT 1`,
       [companyId, platform, accountId, customerId]);
     if (!user) {
       [user] = await this.dataSource.query(`
