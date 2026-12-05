@@ -97,6 +97,7 @@ const MIGRATION_FILES = [
   'supabase_comment_ref.sql',
   // after the order tables exist (fresh installs too)
   'supabase_order_waiting_status.sql',
+  'supabase_open_api_updated.sql',
 ] as const;
 
 function migrationDir(): string | null {

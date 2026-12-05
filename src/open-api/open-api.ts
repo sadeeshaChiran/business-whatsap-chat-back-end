@@ -14,7 +14,8 @@
  *    PATCH  /open/orders/number/:no/status       the same, by the shop's order number
  *    GET    /open/bookings?status=&since=        bookings                   PATCH /open/bookings/:id/status { status }
  *
- *  OUT (we call the shop – webhook): order.created, order.status_changed, booking.created, booking.status_changed, ping.
+ *  OUT (we call the shop – webhook): order.created, order.status_changed, order.updated (items / address / total edited),
+ *    booking.created, booking.status_changed, booking.updated, ping. A shop that takes status_changed also gets updated.
  *    POST <url>  JSON { id, event, created_at, data }  header X-AgentMetra-Signature: t=<unix>,v1=<hex hmac_sha256(secret, "<t>.<body>")>
  *    A worker looks at orders / bookings every 20 s, so every change is sent whatever made it (bot, team, app, API).
  *    A failed call is tried again (1, 2, 4 … 60 min, 12 times). Test customers (999…) are never sent.
@@ -52,7 +53,7 @@ import { BOT_BOOKING_STATUSES } from '../sales-bot/entities/bot-booking.entity';
 import { StockService } from '../reports/stock';
 
 export const ORDER_STATUSES = ['Pending', 'Waiting', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] as const;
-export const WEBHOOK_EVENTS = ['order.created', 'order.status_changed', 'booking.created', 'booking.status_changed'] as const;
+export const WEBHOOK_EVENTS = ['order.created', 'order.status_changed', 'order.updated', 'booking.created', 'booking.status_changed', 'booking.updated'] as const;
 const TEST_CUSTOMER = '999%';
 
 /** The request object (the guard puts the API caller on it). */
@@ -388,15 +389,16 @@ export class OpenApiWebhookService implements OnModuleInit, OnModuleDestroy {
   private async due(hook: Webhook, kind: 'order' | 'booking') {
     const table = kind === 'order' ? 'bot_order' : 'bot_booking';
     return this.db.query(`
-      SELECT x.id, x.status::text AS status, s.sent_status, s.attempts
+      SELECT x.id, x.status::text AS status, s.sent_status, s.attempts, x.updated_at, s.sent_updated_at
         FROM ${table} x
         LEFT JOIN bot_channel_user u ON u.id = x.bot_channel_user_id
         LEFT JOIN open_api_sent s ON s.company_id = x.company_id AND s.kind = $2 AND s.ref_id = x.id
        WHERE x.company_id = $1 AND x.created_at >= $3 AND x.created_at < NOW() - interval '10 seconds'
          AND COALESCE(u.external_user_id, '') NOT LIKE '${TEST_CUSTOMER}'
-         AND (s.ref_id IS NULL OR s.sent_status IS DISTINCT FROM x.status::text)
+         AND (s.ref_id IS NULL OR s.sent_status IS DISTINCT FROM x.status::text
+              OR (s.sent_updated_at IS NOT NULL AND x.updated_at::timestamp > s.sent_updated_at + interval '1 second'))
          AND (s.next_at IS NULL OR s.next_at <= NOW())
-       ORDER BY x.id LIMIT 50`, [hook.company_id, kind, hook.enabled_since ?? new Date()]) as Promise<Array<{ id: number; status: string; sent_status: string | null; attempts: number | null }>>;
+       ORDER BY x.id LIMIT 50`, [hook.company_id, kind, hook.enabled_since ?? new Date()]) as Promise<Array<{ id: number; status: string; sent_status: string | null; attempts: number | null; updated_at: string | null; sent_updated_at: string | null }>>;
   }
 
   private async sendFor(hook: Webhook) {
@@ -407,15 +409,18 @@ export class OpenApiWebhookService implements OnModuleInit, OnModuleDestroy {
         : await this.views.bookings(hook.company_id, rows.map((r) => Number(r.id)));
       const byId = new Map(views.map((v) => [Number((v as { id: number }).id), v]));
       for (const row of rows) {
-        const event = `${kind}.${row.sent_status == null ? 'created' : 'status_changed'}`;
-        const wanted = (hook.events ?? []).includes(event);
-        const data = { ...(byId.get(Number(row.id)) as object), ...(row.sent_status != null ? { previous_status: row.sent_status } : {}) };
+        const event = `${kind}.${row.sent_status == null ? 'created' : row.sent_status !== row.status ? 'status_changed' : 'updated'}`;
+        const events = hook.events ?? [];
+        // "updated" is new: a shop that already takes status changes gets edits too
+        const wanted = events.includes(event) || (event.endsWith('.updated') && events.includes(`${kind}.status_changed`));
+        const data = { ...(byId.get(Number(row.id)) as object), ...(row.sent_status != null && row.sent_status !== row.status ? { previous_status: row.sent_status } : {}) };
         const result = wanted ? await this.deliver(hook, event, data) : { ok: true };
         const attempts = Number(row.attempts ?? 0) + 1;
         if (result.ok || attempts >= MAX_ATTEMPTS) {
           await this.db.query(`
-            INSERT INTO open_api_sent (company_id, kind, ref_id, sent_status, attempts, next_at, updated_at) VALUES ($1, $2, $3, $4, 0, NULL, NOW())
-            ON CONFLICT (company_id, kind, ref_id) DO UPDATE SET sent_status = EXCLUDED.sent_status, attempts = 0, next_at = NULL, updated_at = NOW()`,
+            INSERT INTO open_api_sent (company_id, kind, ref_id, sent_status, attempts, next_at, updated_at, sent_updated_at)
+            VALUES ($1, $2, $3, $4, 0, NULL, NOW(), (SELECT x.updated_at::timestamp FROM ${kind === 'order' ? 'bot_order' : 'bot_booking'} x WHERE x.id = $3))
+            ON CONFLICT (company_id, kind, ref_id) DO UPDATE SET sent_status = EXCLUDED.sent_status, attempts = 0, next_at = NULL, updated_at = NOW(), sent_updated_at = EXCLUDED.sent_updated_at`,
             [hook.company_id, kind, row.id, row.status]);
         } else {
           await this.db.query(`

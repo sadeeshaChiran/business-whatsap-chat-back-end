@@ -457,6 +457,9 @@ export function orderToHandle(result: { reply?: string; order?: SalesBotOrder | 
   return null;
 }
 
+/** more than this of one item in one bot order = surely a misread number → the bot asks again */
+export const MAX_BOT_QUANTITY = 50;
+
 @Injectable()
 export class SalesBotEngineService implements OnModuleInit {
   private readonly logger = new Logger(SalesBotEngineService.name);
@@ -2115,6 +2118,19 @@ export class SalesBotEngineService implements OnModuleInit {
     let items = order.items ?? [];
     let weight = Number(order.total_weight_kg ?? 0);
     if (change.items?.length) {
+      // the customer did not write a number like that → do not change the quantity (the AI misread something)
+      const oldQty = new Map((order.items ?? []).map((item) => [Number(item.product_id), Number(item.quantity)]));
+      const said = `${request} ${String(change.request ?? '')}`;
+      const jump = change.items.find((item) => {
+        const qty = Math.round(Number(item.quantity) || 1);
+        const before = oldQty.get(Number(item.product_id)) ?? 0;
+        return qty > Math.max(5, before * 3) && !new RegExp(`(^|\\D)${qty}(\\D|$)`).test(said);
+      });
+      if (jump) {
+        await this.appendOrderNote(order.id, `🔔 Order quantity එක ${jump.quantity} ට වෙනස් කරන්න AI එක හැදුවා – customer එහෙම කිව්වේ නැති නිසා වෙනස් කළේ නැහැ. Check කරන්න: ${request}`);
+        await this.notifyTeam(companyId, 'change_request', 'HIGH', `Check order #${orderNo(order)} quantity`, `${who}: ${request} (AI wanted quantity ${jump.quantity})`, conversation.id, order.id);
+        return { intent: 'change_request', hold: true };
+      }
       const priced = await this.priceItems(companyId, change.items);
       // an item that is not available now → tell the customer, the order stays as it is
       if (priced.problem.startsWith('unavailable:')) return { intent: null, unavailable: priced.problem.slice(12) };
@@ -2260,6 +2276,9 @@ export class SalesBotEngineService implements OnModuleInit {
         weightKg = optionWeight(options[index]) ?? weightKg;
       }
       const quantity = Math.max(1, Math.round(Number(item.quantity) || 1));
+      // a wrong number from the AI (a phone digit, a price, a stock count – e.g. 4697 packs instead of 1) must never
+      // become the order: the bot asks the customer again, a person checks it
+      if (!pricing.anyProduct && quantity > MAX_BOT_QUANTITY) return { items: priced, problem: `check_quantity_for_${product.name} ×${quantity}` };
       priced.push({ product_id: product.id, variant_id: variantId, product_name: product.name, variant_name: variantName, quantity, unit_price: unit, total_price: unit * quantity, weight_kg: weightKg });
     }
     return { items: priced, problem: '' };
@@ -2425,6 +2444,7 @@ export class SalesBotEngineService implements OnModuleInit {
         session.pending_order = { ...pending, summary_shown: false };
         if (problem.startsWith('unavailable:')) return problem;
         if (problem.startsWith('choose_variant_for_')) return `ask:size / colour (${problem.slice('choose_variant_for_'.length)})`;
+        if (problem.startsWith('check_quantity_for_')) return `ask:quantity (${problem.slice('check_quantity_for_'.length).replace(/ ×\d+$/, '')})`;
         if (problem || subtotal <= 0) return `blocked:${problem || 'total is zero'}`;
         const missingNow = [!name ? 'name' : '', !address ? 'address' : '',
           isSocial && phone.replace(/\D/g, '').length < 9 ? 'phone number' : ''].filter(Boolean);
@@ -2437,6 +2457,11 @@ export class SalesBotEngineService implements OnModuleInit {
     // Not available right now → the bot tells the customer and keeps helping (no hand-over)
     if (problem.startsWith('unavailable:')) {
       return problem;
+    }
+    // a quantity that cannot be right → ask the customer how many (nothing is saved)
+    if (problem.startsWith('check_quantity_for_')) {
+      session.pending_order = { ...pending, summary_shown: false };
+      return `ask:quantity (${problem.slice('check_quantity_for_'.length).replace(/ ×\d+$/, '')})`;
     }
     // Something a person must look at (unknown product / variant, zero total)
     if (problem || subtotal <= 0) {

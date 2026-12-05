@@ -11,7 +11,7 @@ import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.in
 import {
   BookingsQueryDto, CreateBotServiceDto, CreateDeliveryZoneDto, FollowUpActionDto, RepliesQueryDto, ReportQueryDto, SalesBotTestDto,
   SimulateCustomerMessageDto, SimulatorConversationQueryDto, UpdateBookingNotesDto, UpdateBookingStatusDto, UpdateBotServiceDto,
-  UpdateDeliveryZoneDto, UpdateSalesBotSettingsDto, CatalogQueryDto, ManualBookingDto, ManualOrderDto, ManualQuoteDto,
+  UpdateDeliveryZoneDto, UpdateSalesBotSettingsDto, CatalogQueryDto, ManualBookingDto, ManualOrderDto, ManualQuoteDto, EditOrderDto,
 } from './dto/sales-bot.dto';
 import { SalesBotAdminService } from './sales-bot-admin.service';
 import { ManualOrdersService } from './manual-orders.service';
@@ -42,6 +42,13 @@ export class SalesBotController {
   @Roles('admin', 'supervisor', 'agent')
   manualOrder(@CurrentUser() user: AuthenticatedUser, @Param('id', ParseIntPipe) id: number, @Body() dto: ManualOrderDto) {
     return this.manual.createOrder(user, id, dto);
+  }
+
+  /** edit an order: products, quantities, address, name, phone, area (prices + delivery + stock again) */
+  @Post('orders/:id/edit')
+  @Roles('admin', 'supervisor', 'agent')
+  editOrder(@CurrentUser() user: AuthenticatedUser, @Param('id', ParseIntPipe) id: number, @Body() dto: EditOrderDto) {
+    return this.manual.editOrder(user, id, dto);
   }
 
   @Post('conversations/:id/manual-booking')
