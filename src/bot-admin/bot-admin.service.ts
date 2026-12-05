@@ -5375,6 +5375,55 @@ export class BotAdminService {
     }
   }
 
+  /* ───── Quick replies (chat box) ───── */
+
+  async getQuickReplies(user: AuthenticatedUser) {
+    const companyId = this.requireUserCompanyId(user);
+    return this.customerNoteRepository.query(
+      `SELECT id, shortcut, text, created_by FROM chat_quick_reply WHERE company_id = $1 ORDER BY lower(shortcut)`, [companyId]);
+  }
+
+  async saveQuickReply(user: AuthenticatedUser, payload: { id?: number; shortcut?: string; text?: string }) {
+    const companyId = this.requireUserCompanyId(user);
+    const shortcut = String(payload.shortcut ?? '').trim().replace(/^\/+/, '').trim().replace(/\s+/g, '-').slice(0, 40);
+    const text = String(payload.text ?? '').trim().slice(0, 4000);
+    if (!shortcut) throw new BadRequestException('Give the quick reply a short name (e.g. price, delivery).');
+    if (!text) throw new BadRequestException('Write the message.');
+    const [clash] = await this.customerNoteRepository.query(
+      `SELECT id FROM chat_quick_reply WHERE company_id = $1 AND lower(shortcut) = lower($2) AND id <> COALESCE($3::int, 0)`, [companyId, shortcut, payload.id ?? null]);
+    if (clash) throw new BadRequestException(`"/${shortcut}" is already used – choose another name.`);
+    if (payload.id) {
+      const row = await this.quickReplyForChange(user, companyId, Number(payload.id));
+      const [saved] = await this.customerNoteRepository.query(
+        `UPDATE chat_quick_reply SET shortcut = $2, text = $3, updated_at = NOW() WHERE id = $1 RETURNING id, shortcut, text, created_by`, [row.id, shortcut, text]);
+      return saved;
+    }
+    const [count] = await this.customerNoteRepository.query(`SELECT COUNT(*)::int AS n FROM chat_quick_reply WHERE company_id = $1`, [companyId]);
+    if (Number(count?.n) >= 300) throw new BadRequestException('Up to 300 quick replies – delete some first.');
+    const [saved] = await this.customerNoteRepository.query(
+      `INSERT INTO chat_quick_reply (company_id, shortcut, text, created_by) VALUES ($1, $2, $3, $4) RETURNING id, shortcut, text, created_by`,
+      [companyId, shortcut, text, Number(user.id) || null]);
+    return saved;
+  }
+
+  async deleteQuickReply(user: AuthenticatedUser, id: number) {
+    const companyId = this.requireUserCompanyId(user);
+    const row = await this.quickReplyForChange(user, companyId, id);
+    await this.customerNoteRepository.query(`DELETE FROM chat_quick_reply WHERE id = $1`, [row.id]);
+    return { id: row.id, deleted: true };
+  }
+
+  /** the owner / a supervisor changes any quick reply; an agent only the ones he wrote */
+  private async quickReplyForChange(user: AuthenticatedUser, companyId: number, id: number) {
+    const [row] = await this.customerNoteRepository.query(`SELECT id, created_by FROM chat_quick_reply WHERE id = $1 AND company_id = $2`, [id, companyId]);
+    if (!row) throw new NotFoundException('Quick reply not found.');
+    const company = await this.getCompanyForUser(user);
+    if (!this.managesAll(user, company) && Number(row.created_by) !== Number(user.id)) {
+      throw new ForbiddenException('Only the owner or the person who added it can change this quick reply.');
+    }
+    return { id: Number(row.id) };
+  }
+
   /**
    * Menu badges: chats with unread customer messages, unchecked notes, pending orders.
    * Agents: only their own customers. Cheap counts – the menu asks again on live events.
