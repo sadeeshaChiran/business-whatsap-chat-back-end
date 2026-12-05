@@ -147,6 +147,7 @@ export function followUpView(conversation: BotConversation) {
  * so "077 123 4567", "0771234567" and "94771234567" find the same chat.
  */
 /** Orders page query (all optional; `page` switches the answer to { items, total, page, size, counts }). */
+export type NoteListQuery = { page?: string; size?: string; q?: string; status?: string; author?: string; agent?: string; from?: string; to?: string };
 export type OrderListQuery = { page?: string; size?: string; q?: string; status?: string; agent?: string; from?: string; to?: string };
 
 export function chatSearch(search?: string | null): { text: string; digits: string | null } | null {
@@ -5202,7 +5203,8 @@ export class BotAdminService {
     return this.enrichNotes(companyId, rows.map((row) => this.mapCustomerNote(row)));
   }
 
-  async listCustomerNotes(user: AuthenticatedUser) {
+  async listCustomerNotes(user: AuthenticatedUser, query?: NoteListQuery) {
+    if (query?.page) return this.notePage(user, query);
     const companyId = this.requireUserCompanyId(user);
     const company = await this.getCompanyForUser(user);
     if (!company || Number(company.id) !== companyId) {
@@ -5234,6 +5236,77 @@ export class BotAdminService {
       .getMany();
 
     return this.enrichNotes(companyId, rows.map((row) => this.mapCustomerNote(row)));
+  }
+
+  /**
+   * Customer notes page: one page at a time (opens fast) with filters – search (customer name / number / note text),
+   * status (to check / checked / all), who wrote it (bot / team), the customer's agent, from–to date.
+   * counts = how many to check / checked / all with the other filters (for the tabs).
+   */
+  private async notePage(user: AuthenticatedUser, query: NoteListQuery) {
+    const companyId = this.requireUserCompanyId(user);
+    const company = await this.getCompanyForUser(user);
+    if (!company || Number(company.id) !== companyId) throw new ForbiddenException('Company not found.');
+    const isAdmin = this.managesAll(user, company);
+    const page = Math.max(1, Math.floor(Number(query.page) || 1));
+    const size = Math.min(100, Math.max(10, Math.floor(Number(query.size) || 30)));
+    const empty = { items: [], total: 0, page, size, counts: { open: 0, checked: 0, all: 0 } };
+    const mine = isAdmin ? null : await this.agentClientIds(companyId, Number(user.id));
+    if (mine && !mine.length) return empty;
+
+    // the latest chat of the note's customer (its agent)
+    const latestChat = `(SELECT MAX(c2.id) FROM bot_conversation c2 WHERE c2.bot_channel_user_id = "note"."bot_channel_user_id")`;
+    const base = () => {
+      const qb = this.customerNoteRepository.createQueryBuilder('note')
+        .leftJoin('note.channelUser', 'channelUser')
+        .where('CAST(note.company_id AS BIGINT) = CAST(:companyId AS BIGINT)', { companyId });
+      if (mine) qb.andWhere('note.bot_channel_user_id IN (:...mine)', { mine });
+      const term = String(query.q ?? '').trim();
+      const find = chatSearch(term);
+      if (find) {
+        qb.andWhere(`("note"."content" ILIKE :findText OR "channelUser"."display_name" ILIKE :findText OR "channelUser"."external_user_id" ILIKE :findText
+          ${find.digits ? 'OR "channelUser"."external_user_id" LIKE :findDigits' : ''})`, { findText: find.text, findDigits: find.digits });
+      }
+      if (query.author === 'bot') qb.andWhere('note.created_by_user_id IS NULL');
+      else if (query.author === 'team') qb.andWhere('note.created_by_user_id IS NOT NULL');
+      const agent = String(query.agent ?? '').trim();
+      if (isAdmin && agent === 'none') {
+        qb.andWhere(`NOT EXISTS (SELECT 1 FROM bot_conversation c WHERE c.id = ${latestChat} AND c.assigned_agent_id IS NOT NULL)`);
+      } else if (isAdmin && /^\d+$/.test(agent)) {
+        qb.andWhere(`EXISTS (SELECT 1 FROM bot_conversation c WHERE c.id = ${latestChat} AND CAST(c.assigned_agent_id AS BIGINT) = :noteAgent)`, { noteAgent: Number(agent) });
+      }
+      const day = (value?: string) => (/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? '')) ? String(value) : null);
+      // note.created_at is timestamptz → its Sri Lanka date directly
+      const localDay = `("note"."created_at"::timestamptz AT TIME ZONE 'Asia/Colombo')::date`;
+      if (day(query.from)) qb.andWhere(`${localDay} >= CAST(:noteFrom AS date)`, { noteFrom: day(query.from) });
+      if (day(query.to)) qb.andWhere(`${localDay} <= CAST(:noteTo AS date)`, { noteTo: day(query.to) });
+      return qb;
+    };
+
+    const countRows: Array<{ checked: boolean; n: string }> = await base()
+      .select('COALESCE(note.checked_by_admin, FALSE)', 'checked').addSelect('COUNT(*)', 'n')
+      .groupBy('COALESCE(note.checked_by_admin, FALSE)').getRawMany();
+    const counts = { open: 0, checked: 0, all: 0 };
+    for (const row of countRows) {
+      const n = Number(row.n);
+      if (row.checked === true || String(row.checked) === 'true') counts.checked += n; else counts.open += n;
+      counts.all += n;
+    }
+    const status = query.status === 'checked' ? 'checked' : query.status === 'all' ? 'all' : 'open';
+    const listQb = base();
+    if (status === 'open') listQb.andWhere('COALESCE(note.checked_by_admin, FALSE) = FALSE');
+    if (status === 'checked') listQb.andWhere('COALESCE(note.checked_by_admin, FALSE) = TRUE');
+    const total = counts[status];
+    const idRows: Array<{ id: string }> = await listQb.select('note.id', 'id')
+      .orderBy('note.created_at', 'DESC').addOrderBy('note.id', 'DESC')
+      .offset((page - 1) * size).limit(size).getRawMany();
+    const ids = idRows.map((row) => Number(row.id));
+    if (!ids.length) return { ...empty, counts, total };
+    const rows = await this.customerNoteRepository.find({ where: { id: In(ids) }, relations: ['channelUser'] });
+    const order = new Map(ids.map((id, index) => [id, index]));
+    rows.sort((a, b) => (order.get(Number(a.id)) ?? 0) - (order.get(Number(b.id)) ?? 0));
+    const items = await this.enrichNotes(companyId, rows.map((row) => this.mapCustomerNote(row)));
+    return { items, total, page, size, counts };
   }
 
   async listChannelUserNotes(user: AuthenticatedUser, channelUserId: number) {

@@ -23,7 +23,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { AdminOnly } from '../auth/decorators/roles.decorator';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface';
-import { BotAdminService, type OrderListQuery } from './bot-admin.service';
+import { BotAdminService, type NoteListQuery, type OrderListQuery } from './bot-admin.service';
 import { CreateBotTrainingDto } from './dto/create-bot-training.dto';
 import { UpdateBotTrainingDto } from './dto/update-bot-training.dto';
 import { BotUsersQueryDto } from './dto/bot-users-query.dto';
@@ -572,9 +572,10 @@ export class BotAdminController {
     );
   }
 
+  /** ?page=1&size=30&q=&status=open|checked|all&author=bot|team&agent=<id>|none&from=&to= → one page; no page = the old list */
   @Get('notes')
-  listCustomerNotes(@CurrentUser() user: AuthenticatedUser) {
-    return this.botAdminService.listCustomerNotes(user);
+  listCustomerNotes(@CurrentUser() user: AuthenticatedUser, @Query() query: NoteListQuery) {
+    return this.botAdminService.listCustomerNotes(user, query);
   }
 
   @Get('notes/channel-user/:channelUserId')
