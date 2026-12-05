@@ -10,6 +10,7 @@ import { BotAdminController } from './bot-admin.controller';
 import { BotAdminService } from './bot-admin.service';
 import { MessagePrivacyService } from './message-privacy';
 import { SendSafetyService } from './send-safety';
+import { LiveEventsSubscriber } from './live-events.subscriber';
 import { BotChannelUser } from './entities/bot-channel-user.entity';
 import { BotConversation } from './entities/bot-conversation.entity';
 import { BotFlag } from './entities/bot-flag.entity';
@@ -60,7 +61,7 @@ import { TrainingFilesPublicController } from './training-files';
   ],
   // ChatMediaPublicController serves the signed public links (invoice PDFs, Instagram media)
   controllers: [BotAdminController, ChatMediaPublicController, TrainingFilesPublicController],
-  providers: [BotAdminService, PusherService, MetaSocialSenderService, MessagePrivacyService, SendSafetyService],
+  providers: [BotAdminService, PusherService, MetaSocialSenderService, MessagePrivacyService, SendSafetyService, LiveEventsSubscriber],
   // the sales bot reuses order messages and invoices
   exports: [BotAdminService, MessagePrivacyService],
 })

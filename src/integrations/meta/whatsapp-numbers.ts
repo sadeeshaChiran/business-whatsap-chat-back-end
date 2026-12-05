@@ -77,6 +77,8 @@ export class WhatsappNumbersService {
       const phone = await this.metaGraph.fetchWhatsappPhoneNumber(channel.meta_phone_number_id.trim(), channel.meta_access_token.trim());
       await this.dataSource.query(`UPDATE whatsapp_channels SET display_phone = $2, verified_name = COALESCE(verified_name, $3) WHERE id = $1`,
         [channel.id, phone.display_phone_number || null, phone.verified_name || null]);
+      // now the phone is known: the same number's earlier chats (removed and connected again) come back
+      await this.channels.adoptOldChats(Number(channel.company_id), Number(channel.id));
       return { ...channel, display_phone: phone.display_phone_number || null, verified_name: channel.verified_name ?? (phone.verified_name || null) };
     } catch (error) {
       this.logger.warn(`number ${channel.id}: could not read the phone from Meta (${error instanceof Error ? error.message : String(error)})`);

@@ -947,6 +947,11 @@ export class AgentRoutingService {
       }
     }
 
+    // an agent is back: the chats another agent covered while he was offline (and has not opened yet) go back to him
+    assigned += await this.returnCoveredChats(companyId).catch((error) => {
+      this.logger.warn(`Return covered chats failed for company ${companyId}: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    });
     // a number's own agent is back: the chats another agent covered for him (and has not opened yet) go back to him
     assigned += await this.returnNumberChatsToOwners(companyId).catch((error) => {
       this.logger.warn(`Return to number agents failed for company ${companyId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1063,6 +1068,104 @@ export class AgentRoutingService {
       moved += 1;
     }
     if (moved > 0) this.logger.log(`Returned ${moved} chat(s) to their number's agent (company ${companyId})`);
+    return moved;
+  }
+
+  /**
+   * A customer writes in a chat whose agent is offline: an online agent takes it (the number's own agents first, then
+   * anyone online). The offline agent is remembered (cover_for_agent_id) so the chat can go back to him later.
+   * Returns the new agent, or null when nobody else is online (the chat then stays with its agent).
+   */
+  async coverForOfflineAgent(companyId: number, conversationId: number, offlineAgentId: number, phone: string): Promise<number | null> {
+    const online = await this.getActiveAgents(companyId, offlineAgentId);
+    if (!online.length) return null;
+    const allowed = await this.numberAgentIds(conversationId);
+    const owners = allowed ? online.filter((agent) => allowed.includes(Number(agent.id))) : [];
+    const pool = owners.length ? owners : online;
+    const target = await this.pickLeastBusyAgent(companyId, pool, await this.getLastAssignedAgentId(companyId));
+    // remember the first agent (a chat covered twice still goes back to its own agent)
+    await this.conversationRepository.query(
+      `UPDATE bot_conversation SET cover_for_agent_id = COALESCE(cover_for_agent_id, $2) WHERE id = $1`, [conversationId, offlineAgentId]);
+    await this.assignConversationToAgent(companyId, conversationId, target.id, 'round_robin', phone);
+    this.logger.log(`Conversation ${conversationId}: agent ${offlineAgentId} is offline, agent ${target.id} covers`);
+    return Number(target.id);
+  }
+
+  /**
+   * Every minute: accepted chats (any channel) whose agent is offline and whose customer wrote in the last hour with no
+   * reply since – an online agent covers them. Also returns covered chats to agents who are back online.
+   */
+  async coverWaitingChatsOfOfflineAgents(): Promise<number> {
+    const rows: Array<{ id: number; company_id: number }> = await this.conversationRepository.query(
+      `SELECT c.id, cu.company_id
+         FROM bot_conversation c
+         JOIN bot_channel_user cu ON cu.id = c.bot_channel_user_id
+         JOIN app_user a ON CAST(a.id AS BIGINT) = CAST(c.assigned_agent_id AS BIGINT)
+        WHERE c.status = 'active' AND COALESCE(a.is_agent_active, FALSE) = FALSE
+          AND COALESCE(cu.system_kind, '') <> 'system'
+          AND c.last_message_at::timestamptz >= NOW() - INTERVAL '1 hour'
+          AND (SELECT m.direction::text FROM bot_message m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) = 'inbound'
+          AND EXISTS (SELECT 1 FROM app_user o WHERE CAST(o.company_id AS BIGINT) = CAST(cu.company_id AS BIGINT)
+                        AND COALESCE(o.is_agent_active, FALSE) = TRUE AND COALESCE(o.is_active, TRUE) = TRUE AND o.id <> a.id)
+        LIMIT 200`,
+    ).catch(() => []);
+    let moved = 0;
+    for (const row of rows) {
+      if (await this.coverIfAgentOffline(Number(row.company_id), Number(row.id)).catch(() => null)) moved += 1;
+    }
+    if (moved > 0) this.logger.log(`Covered ${moved} waiting chat(s) of offline agents`);
+    const companies: Array<{ company_id: number }> = await this.conversationRepository.query(
+      `SELECT DISTINCT cu.company_id FROM bot_conversation c JOIN bot_channel_user cu ON cu.id = c.bot_channel_user_id
+        WHERE c.cover_for_agent_id IS NOT NULL AND c.status IN ('pending', 'active')`).catch(() => []);
+    for (const company of companies) await this.returnCoveredChats(Number(company.company_id)).catch(() => 0);
+    return moved;
+  }
+
+  /** Messenger / Instagram / handoff: same rule as WhatsApp – an accepted chat of an offline agent goes to an online one. */
+  async coverIfAgentOffline(companyId: number, conversationId: number): Promise<number | null> {
+    const conv = await this.conversationRepository.findOne({ where: { id: conversationId }, relations: ['channelUser'] });
+    if (!conv || conv.status !== 'active' || !conv.assigned_agent_id) return null;
+    if (conv.channelUser?.system_kind === 'system') return null;
+    if (await this.isAgentOnline(Number(conv.assigned_agent_id))) return null;
+    return this.coverForOfflineAgent(companyId, conversationId, Number(conv.assigned_agent_id), conv.channelUser?.external_user_id ?? '');
+  }
+
+  /**
+   * An agent is online again: the chats another agent covered for him and has NOT opened or answered since go back to
+   * him. Chats the covering agent already works on stay with that agent (they are no longer marked as covered).
+   */
+  async returnCoveredChats(companyId: number): Promise<number> {
+    const onlineIds = (await this.getActiveAgents(companyId)).map((agent) => Number(agent.id));
+    if (!onlineIds.length) return 0;
+    const untouched = `(c.agent_last_read_at IS NULL OR c.assigned_at IS NULL OR c.agent_last_read_at::timestamptz < c.assigned_at::timestamptz)
+          AND NOT EXISTS (SELECT 1 FROM bot_message m
+                           WHERE m.conversation_id = c.id AND m.sender_user_id = c.assigned_agent_id
+                             AND (c.assigned_at IS NULL OR m.created_at::timestamptz >= c.assigned_at::timestamptz))`;
+    const rows: Array<{ id: number; agent_id: number; owner: number }> = await this.conversationRepository.query(
+      `SELECT c.id, c.assigned_agent_id AS agent_id, c.cover_for_agent_id AS owner
+         FROM bot_conversation c JOIN bot_channel_user cu ON cu.id = c.bot_channel_user_id
+        WHERE CAST(cu.company_id AS BIGINT) = $1 AND c.cover_for_agent_id = ANY($2::bigint[])
+          AND c.status IN ('pending', 'active') AND c.assigned_agent_id IS NOT NULL
+          AND CAST(c.assigned_agent_id AS BIGINT) <> c.cover_for_agent_id
+          AND ${untouched}`,
+      [companyId, onlineIds],
+    );
+    let moved = 0;
+    for (const row of rows) {
+      await this.assignConversationToAgent(companyId, Number(row.id), Number(row.owner), 'sticky');
+      await this.conversationRepository.query(`UPDATE bot_conversation SET cover_for_agent_id = NULL WHERE id = $1`, [row.id]);
+      this.pusherService.trigger(`company-${companyId}`, 'conversation_updated', {
+        conversation_id: Number(row.id), agent_id: Number(row.owner), previous_agent_id: Number(row.agent_id), assignment_mode: 'sticky', returned_to_agent: true,
+      });
+      moved += 1;
+    }
+    // the covering agent already works on these (or they went back by hand): not covered any more
+    await this.conversationRepository.query(
+      `UPDATE bot_conversation c SET cover_for_agent_id = NULL FROM bot_channel_user cu
+        WHERE cu.id = c.bot_channel_user_id AND CAST(cu.company_id AS BIGINT) = $1 AND c.cover_for_agent_id = ANY($2::bigint[])
+          AND (c.status NOT IN ('pending', 'active') OR CAST(c.assigned_agent_id AS BIGINT) = c.cover_for_agent_id OR NOT (${untouched}))`,
+      [companyId, onlineIds]);
+    if (moved > 0) this.logger.log(`Returned ${moved} covered chat(s) to their agent (company ${companyId})`);
     return moved;
   }
 
@@ -1259,6 +1362,20 @@ export class AgentRoutingService {
           assignedAgentId: result.agentId,
           status: nextStatus,
         };
+      }
+
+      // the customer wrote again but his agent is offline now: an online agent answers (it goes back later if untouched)
+      if (conversation.status === 'active' && assignedId && !(await this.isAgentOnline(assignedId))) {
+        const coverId = await this.coverForOfflineAgent(companyId, conversation.id, assignedId, normalizedPhone).catch((error) => {
+          this.logger.warn(`Cover for offline agent failed (conversation ${conversation!.id}): ${error instanceof Error ? error.message : String(error)}`);
+          return null;
+        });
+        if (coverId) {
+          const refreshed = await this.conversationRepository.findOne({ where: { id: conversation.id } });
+          const nextStatus = refreshed?.status ?? 'pending';
+          this.triggerClientMessageNotification({ companyId, conversationId: conversation.id, assignedAgentId: coverId, status: nextStatus, preview: clientMessagePreview });
+          return { conversationId: conversation.id, assignedAgentId: coverId, status: nextStatus };
+        }
       }
 
       this.triggerClientMessageNotification({

@@ -1,8 +1,9 @@
-import { ConflictException, Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Company } from '../company/entities/company.entity';
 import { WhatsappChannel } from './entities/whatsapp-channel.entity';
+import { adoptOldChats } from './release-whatsapp-channel';
 
 export type WhatsappChannelSnapshot = {
   instance_name: string | null;
@@ -16,6 +17,7 @@ export type WhatsappChannelSnapshot = {
 
 @Injectable()
 export class WhatsappChannelService {
+  private readonly logger = new Logger(WhatsappChannelService.name);
   constructor(
     @InjectRepository(WhatsappChannel)
     private readonly whatsappChannelRepository: Repository<WhatsappChannel>,
@@ -118,7 +120,7 @@ export class WhatsappChannelService {
     const resolvedInstanceName =
       instanceName || metaPhoneNumberId || `company-${companyId}`;
 
-    return this.whatsappChannelRepository.save(
+    const created = await this.whatsappChannelRepository.save(
       this.whatsappChannelRepository.create({
         company_id: companyId,
         company_name: companyName,
@@ -136,12 +138,14 @@ export class WhatsappChannelService {
         created_at: new Date(),
       }),
     );
+    await this.adoptOldChats(companyId, Number(created.id));
+    return created;
   }
 
   /** Another number for the company (not the main one). The first number of a company becomes its main number. */
   async addNumber(companyId: number, companyName: string, patch: Partial<WhatsappChannel>): Promise<WhatsappChannel> {
     const count = await this.whatsappChannelRepository.count({ where: { company_id: companyId } });
-    return this.whatsappChannelRepository.save(this.whatsappChannelRepository.create({
+    const saved = await this.whatsappChannelRepository.save(this.whatsappChannelRepository.create({
       company_id: companyId,
       company_name: companyName,
       instance_name: patch.meta_phone_number_id?.trim() || `company-${companyId}-${Date.now()}`,
@@ -154,6 +158,20 @@ export class WhatsappChannelService {
       created_at: new Date(),
       ...patch,
     }));
+    await this.adoptOldChats(companyId, Number(saved.id));
+    return saved;
+  }
+
+  /** The same number connected again: its earlier chats, agents and label come back (see adoptOldChats). */
+  async adoptOldChats(companyId: number, channelId: number): Promise<number> {
+    try {
+      const moved = await adoptOldChats(this.whatsappChannelRepository.manager, companyId, channelId);
+      if (moved > 0) this.logger.log(`WhatsApp number ${channelId}: ${moved} earlier customer(s) of the same number came back (company ${companyId})`);
+      return moved;
+    } catch (error) {
+      this.logger.warn(`adopt old chats skipped: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
   }
 
   toSnapshot(channel: WhatsappChannel | null): WhatsappChannelSnapshot {
