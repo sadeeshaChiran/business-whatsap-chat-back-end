@@ -1893,9 +1893,10 @@ export class BotAdminService {
       .andWhere("COALESCE(channelUser.system_kind, '') <> 'system'") // OTP / service senders: Inbox → System messages
       .andWhere(agentId ? 'CAST(conversation.assigned_agent_id AS BIGINT) = CAST(:agentId AS BIGINT)' : '1=1', { agentId })
       // search every chat of the shop (not only the loaded page): name, number, or the name / number on its orders
-      .andWhere(find ? `(channelUser.display_name ILIKE :findText OR channelUser.external_user_id ILIKE :findText
-          ${find.digits ? 'OR channelUser.external_user_id LIKE :findDigits' : ''}
-          OR EXISTS (SELECT 1 FROM bot_order o WHERE o.bot_channel_user_id = channelUser.id
+      // the alias is quoted: inside the sub-query TypeORM does not rewrite it (unquoted = "missing FROM-clause entry")
+      .andWhere(find ? `("channelUser"."display_name" ILIKE :findText OR "channelUser"."external_user_id" ILIKE :findText
+          ${find.digits ? 'OR "channelUser"."external_user_id" LIKE :findDigits' : ''}
+          OR EXISTS (SELECT 1 FROM bot_order o WHERE o.bot_channel_user_id = "channelUser"."id"
                       AND (o.customer_name ILIKE :findText ${find.digits ? "OR regexp_replace(COALESCE(o.customer_phone, ''), '[^0-9]', '', 'g') LIKE :findDigits" : ''})))` : '1=1',
         find ? { findText: find.text, findDigits: find.digits } : {})
       .orderBy('conversation.last_message_at', 'DESC', 'NULLS LAST')
