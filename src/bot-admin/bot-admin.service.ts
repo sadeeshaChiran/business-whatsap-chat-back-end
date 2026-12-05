@@ -3899,7 +3899,12 @@ export class BotAdminService {
 
     const channelUserIds = await this.agentClientIds(companyId, agentId);
 
-    // orders of my current clients + every order that counts for me (also of customers I no longer hold)
+    // orders of my current clients + orders I took whose customer is not another agent's now
+    // (one order is shown to ONE agent: when the customer moved to another agent, the order moves with him)
+    const notOtherAgents = `NOT EXISTS (SELECT 1 FROM bot_conversation oc
+        WHERE oc.bot_channel_user_id = o.bot_channel_user_id
+          AND oc.id = (SELECT MAX(oc2.id) FROM bot_conversation oc2 WHERE oc2.bot_channel_user_id = o.bot_channel_user_id)
+          AND oc.assigned_agent_id IS NOT NULL AND CAST(oc.assigned_agent_id AS BIGINT) <> CAST(:agentId AS BIGINT))`;
     return this.orderRepository
       .createQueryBuilder('o')
       .leftJoinAndSelect('o.channelUser', 'channelUser')
@@ -3908,7 +3913,9 @@ export class BotAdminService {
       .where('CAST(o.company_id AS BIGINT) = CAST(:companyId AS BIGINT)', {
         companyId,
       })
-      .andWhere(channelUserIds.length ? '(o.bot_channel_user_id IN (:...channelUserIds) OR o.agent_id = :agentId)' : 'o.agent_id = :agentId', {
+      .andWhere(channelUserIds.length
+        ? `(o.bot_channel_user_id IN (:...channelUserIds) OR (o.agent_id = :agentId AND ${notOtherAgents}))`
+        : `(o.agent_id = :agentId AND ${notOtherAgents})`, {
         channelUserIds, agentId,
       })
       .orderBy('o.id', 'DESC')

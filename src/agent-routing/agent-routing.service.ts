@@ -474,8 +474,19 @@ export class AgentRoutingService {
       return { agentId: stickyAgent.id, assignmentMode: 'sticky' };
     }
 
-    const agents = (await this.getActiveAgents(companyId, excludeAgentId))
-      .filter((agent) => !allowed || allowed.includes(Number(agent.id)));
+    const online = await this.getActiveAgents(companyId, excludeAgentId);
+    let agents = online.filter((agent) => !allowed || allowed.includes(Number(agent.id)));
+    if (agents.length === 0 && allowed && online.length > 0) {
+      // the number's own agents are all offline: another online agent takes the chat so the customer is not left
+      // waiting (the earlier agent of this customer first). It goes back to the number's agent when he comes online
+      // and nobody has opened / answered it yet (returnNumberChatsToOwners).
+      const fallback = resolvedSticky && online.some((agent) => Number(agent.id) === Number(resolvedSticky.id)) ? resolvedSticky : null;
+      if (fallback) {
+        await this.assignConversationToAgent(companyId, conversationId, fallback.id, 'round_robin', phone, { forcePending: options?.forcePending });
+        return { agentId: fallback.id, assignmentMode: 'round_robin' };
+      }
+      agents = online;
+    }
     if (agents.length === 0) {
       this.logger.warn(
         `No online agents for company ${companyId}${allowed ? ' (agents of this number)' : ''}; conversation ${conversationId} left unassigned`,
@@ -936,6 +947,11 @@ export class AgentRoutingService {
       }
     }
 
+    // a number's own agent is back: the chats another agent covered for him (and has not opened yet) go back to him
+    assigned += await this.returnNumberChatsToOwners(companyId).catch((error) => {
+      this.logger.warn(`Return to number agents failed for company ${companyId}: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    });
     // more agents online now: untouched chats are shared fairly (see rebalanceUntouchedChats)
     assigned += await this.rebalanceUntouchedChats(companyId).catch((error) => {
       this.logger.warn(`Rebalance failed for company ${companyId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1001,6 +1017,52 @@ export class AgentRoutingService {
       moved += 1;
     }
     if (moved > 0) this.logger.log(`Shared ${moved} untouched chat(s) between ${ids.length} online agents (company ${companyId})`);
+    return moved;
+  }
+
+  /**
+   * Channels → WhatsApp → "Agents for this number": while the number's agents were offline another agent covered its
+   * chats. When one of them is online again, the chats the other agent has NOT opened or answered since he got them go
+   * back to the number's agent (the least busy one). Chats somebody already works on never move.
+   */
+  async returnNumberChatsToOwners(companyId: number): Promise<number> {
+    const onlineIds = new Set((await this.getActiveAgents(companyId)).map((agent) => Number(agent.id)));
+    if (onlineIds.size === 0) return 0;
+    const rows: Array<{ id: number; agent_id: number; owners: Array<string | number> }> = await this.conversationRepository.query(
+      `SELECT c.id, c.assigned_agent_id AS agent_id, wc.agent_ids AS owners
+         FROM bot_conversation c
+         JOIN bot_channel_user cu ON cu.id = c.bot_channel_user_id
+         JOIN whatsapp_channels wc ON wc.id = COALESCE(cu.whatsapp_channel_id, cu.first_whatsapp_channel_id)
+        WHERE CAST(cu.company_id AS BIGINT) = $1 AND cu.platform = 'whatsapp'
+          AND COALESCE(cardinality(wc.agent_ids), 0) > 0
+          AND c.status IN ('pending', 'active')
+          AND c.assigned_agent_id IS NOT NULL
+          AND NOT (CAST(c.assigned_agent_id AS BIGINT) = ANY(wc.agent_ids))
+          AND COALESCE(c.assignment_mode, 'round_robin') <> 'manual'
+          AND c.last_message_at::timestamptz >= NOW() - INTERVAL '24 hours'
+          -- untouched: the covering agent has not opened it nor written in it since he got it
+          AND (c.agent_last_read_at IS NULL OR c.assigned_at IS NULL OR c.agent_last_read_at::timestamptz < c.assigned_at::timestamptz)
+          AND NOT EXISTS (SELECT 1 FROM bot_message m
+                           WHERE m.conversation_id = c.id AND m.sender_user_id = c.assigned_agent_id
+                             AND (c.assigned_at IS NULL OR m.created_at::timestamptz >= c.assigned_at::timestamptz))
+        ORDER BY c.last_message_at DESC NULLS LAST, c.id DESC`,
+      [companyId],
+    );
+    if (!rows.length) return 0;
+    const agents = await this.getActiveAgents(companyId);
+    const lastAgentId = await this.getLastAssignedAgentId(companyId);
+    let moved = 0;
+    for (const row of rows) {
+      const owners = (row.owners ?? []).map((id) => Number(id)).filter((id) => onlineIds.has(id));
+      if (!owners.length) continue; // his agents are still offline: the covering agent keeps it
+      const target = await this.pickLeastBusyAgent(companyId, agents.filter((agent) => owners.includes(Number(agent.id))), lastAgentId);
+      await this.assignConversationToAgent(companyId, Number(row.id), target.id, 'round_robin');
+      this.pusherService.trigger(`company-${companyId}`, 'conversation_updated', {
+        conversation_id: Number(row.id), agent_id: target.id, previous_agent_id: Number(row.agent_id), assignment_mode: 'round_robin', returned_to_number_agent: true,
+      });
+      moved += 1;
+    }
+    if (moved > 0) this.logger.log(`Returned ${moved} chat(s) to their number's agent (company ${companyId})`);
     return moved;
   }
 

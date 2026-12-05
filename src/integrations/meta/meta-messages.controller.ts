@@ -736,6 +736,11 @@ export class MetaMessagesController {
       where: { company_id: companyId, platform, source_account_id: accountId, external_user_id: senderId },
     });
     if (!user) {
+      // same customer saved under the other id of the same Page/Instagram (e.g. an older comment reply) → keep one chat
+      user = await this.userRepository.findOne({ where: { company_id: companyId, platform, external_user_id: senderId }, order: { id: 'ASC' } });
+      if (user && user.source_account_id !== accountId) user.source_account_id = accountId;
+    }
+    if (!user) {
       user = this.userRepository.create({
         company_id: companyId,
         app_user_id: null,
