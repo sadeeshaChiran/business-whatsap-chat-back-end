@@ -2593,7 +2593,7 @@ export class BotAdminService {
     id: number,
     requestedPage?: number,
     requestedLimit?: number,
-    options: { beforeId?: number; afterId?: number; light?: boolean } = {},
+    options: { beforeId?: number; afterId?: number; light?: boolean; peek?: boolean } = {},
   ) {
     const paged = requestedPage != null || options.beforeId != null || options.afterId != null;
     const page =
@@ -2666,7 +2666,7 @@ export class BotAdminService {
     // Opening the newest page (or receiving new customer messages while open) = read.
     const isNewestView = options.beforeId == null && page === 1;
     const gotNewInbound = dbMessages.messages.some((message) => message.direction === 'inbound');
-    if (isNewestView && (!options.light || gotNewInbound)) {
+    if (isNewestView && !options.peek && (!options.light || gotNewInbound)) {
       void this.markConversationRead(conversation, user.company_id, Number(user.id)).catch((error) =>
         console.warn(`Mark read failed for conversation ${conversation.id}:`, error instanceof Error ? error.message : error),
       );

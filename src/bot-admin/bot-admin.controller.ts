@@ -252,6 +252,7 @@ export class BotAdminController {
     @Query('before_id') beforeId?: string,
     @Query('after_id') afterId?: string,
     @Query('light') light?: string,
+    @Query('peek') peek?: string,
   ) {
     const result = await this.botAdminService.getConversation(
       user,
@@ -262,6 +263,8 @@ export class BotAdminController {
         beforeId: beforeId ? Number(beforeId) : undefined,
         afterId: afterId ? Number(afterId) : undefined,
         light: light === '1' || light === 'true',
+        // the inbox loads a chat ahead (mouse over it) – that is not "read"
+        peek: peek === '1' || peek === 'true',
       },
     );
     const platform = (result.conversation as { channelUser?: { platform?: string } } | null)?.channelUser?.platform;
