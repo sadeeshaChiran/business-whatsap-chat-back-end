@@ -3,6 +3,7 @@
  *
  *  IN  (the shop calls us, header "Authorization: Bearer am_live_…" or "X-API-Key: am_live_…"):
  *    POST   /open/products                       add / update products by SKU (max 500 a call)
+ *                                                 count_stock: false = do not count stock, "available" alone decides (the shop keeps the stock)
  *    GET    /open/products?sku=&search=&since=&page=&limit=   products with price, availability and stock
  *    PATCH  /open/products/:sku/availability     { available, variant_value? }  (a variant SKU works too)
  *    PUT    /open/products/:sku/stock            { quantity, mode?: set|add, variant_value?, note? }  stock count
@@ -89,6 +90,8 @@ class ApiProductDto {
   @IsOptional() @IsArray() @ArrayMaxSize(200) @ValidateNested({ each: true }) @Type(() => ApiVariantDto) variants?: ApiVariantDto[];
   /** stock of a product without options (counting switches on by itself; 0 = Unavailable) */
   @IsOptional() @IsInt() @Min(0) @Max(1000000) quantity?: number;
+  /** false: stop counting stock for this product; "available" alone decides (orders no longer lower a count or switch it off) */
+  @IsOptional() @IsBoolean() count_stock?: boolean;
 }
 
 export class ApiProductsDto {
@@ -245,9 +248,10 @@ export class OpenApiViews {
       SELECT i.order_id, i.product_id, p.sku, i.product_name, i.variant_text, i.quantity, i.unit_price, i.total_price
         FROM bot_order_item i LEFT JOIN product p ON p.id = i.product_id WHERE i.order_id = ANY($1) ORDER BY i.id`, [ids]);
     // the last status change: who did it (a team member's name or "Bot") and why (a cancel has a reason)
-    const changes: Array<{ order_id: number; status: string; changed_by_name: string | null; changed_by_user_id: number | null; note: string | null; created_at: string }> = await this.db.query(`
-      SELECT DISTINCT ON (h.order_id) h.order_id, h.status::text AS status, h.changed_by_name, h.changed_by_user_id, h.note, h.created_at
-        FROM bot_order_status_history h WHERE h.order_id = ANY($1) ORDER BY h.order_id, h.id DESC`, [ids]).catch(() => []);
+    const changes: Array<{ order_id: number; status: string; changed_by_name: string | null; changed_by_user_id: number | null; changed_by_email: string | null; note: string | null; created_at: string }> = await this.db.query(`
+      SELECT DISTINCT ON (h.order_id) h.order_id, h.status::text AS status, h.changed_by_name, h.changed_by_user_id, au.email AS changed_by_email, h.note, h.created_at
+        FROM bot_order_status_history h LEFT JOIN app_user au ON au.id = h.changed_by_user_id
+       WHERE h.order_id = ANY($1) ORDER BY h.order_id, h.id DESC`, [ids]).catch(() => []);
     const lastChange = new Map(changes.map((c) => [Number(c.order_id), c]));
     const byOrder = new Map<number, unknown[]>();
     for (const i of items) {
@@ -262,10 +266,11 @@ export class OpenApiViews {
       payment_method: o.payment_method || null, delivery_fee: money(o.delivery_fee), total: money(o.total_amount),
       weight_kg: money(o.total_weight_kg), note: o.admin_note || null, invoice_url: o.invoice_url || null,
       items: byOrder.get(Number(o.id)) ?? [], created_at: o.created_at, updated_at: o.updated_at,
-      // e.g. { status: "Confirmed", by: "Dewmini", by_user_id: 72 } · a cancel: { status: "Cancelled", by: "Bot", reason: "…" }
+      // e.g. { status: "Confirmed", by: "Dewmini", by_user_id: 72, by_email: "…", at: "…" } · a cancel: { status: "Cancelled", by: "Bot", reason: "…" }
       status_changed: (() => {
         const c = lastChange.get(Number(o.id));
-        return c ? { status: c.status, by: c.changed_by_name || (c.changed_by_user_id ? `User #${c.changed_by_user_id}` : 'System'), by_user_id: c.changed_by_user_id ?? null, reason: c.note || null, at: c.created_at } : null;
+        return c ? { status: c.status, by: c.changed_by_name || (c.changed_by_user_id ? `User #${c.changed_by_user_id}` : 'System'), by_user_id: c.changed_by_user_id ?? null,
+          by_email: c.changed_by_email || null, reason: c.note || null, at: c.created_at } : null;
       })(),
     }]));
     return ids.map((id) => view.get(id)).filter(Boolean);
@@ -468,6 +473,13 @@ export class OpenApiController {
     for (const [index, item] of dto.products.entries()) {
       const row = saved.results[index];
       if (!row?.id || row.action === 'error') continue;
+      if (item.count_stock === false) {
+        // the shop decides Available / Unavailable itself: no counting, no automatic switch-off at 0
+        await this.db.query(
+          `UPDATE product SET track_stock = FALSE, stock_auto_off = FALSE, is_available = COALESCE($3, is_available), updated_at = NOW()
+            WHERE id = $1 AND company_id = $2`, [row.id, actor.companyId, item.available ?? null]);
+        continue;
+      }
       const counts: Array<{ option?: string; quantity: number }> = [];
       if (item.quantity != null && !(item.variants ?? []).length) counts.push({ quantity: item.quantity });
       for (const v of item.variants ?? []) if (v.quantity != null) counts.push({ option: v.value, quantity: v.quantity });
