@@ -394,6 +394,8 @@ export class FollowUpActionDto {
 export class ManualItemDto {
   @Type(() => Number) @IsInt() product_id: number;
   @IsOptional() @Type(() => Number) @IsInt() variant_id?: number | null;
+  /** the option by name ("Black / XL") – an order being edited keeps its options this way */
+  @IsOptional() @IsString() @MaxLength(200) variant_name?: string;
   @Type(() => Number) @IsInt() @Min(1) @Max(1000) quantity: number;
 }
 
@@ -408,6 +410,23 @@ export class ManualOrderDto extends ManualQuoteDto {
   @IsOptional() @IsString() @MaxLength(1000) address?: string;
   @IsOptional() @IsString() @MaxLength(60) payment_method?: string;
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
+  @IsOptional() @IsBoolean() send_invoice?: boolean;
+}
+
+/** an order item when editing: the option by its number (variant_id) or its name ("Black / XL") */
+export class EditOrderItemDto {
+  @Type(() => Number) @IsInt() product_id: number;
+  @IsOptional() @Type(() => Number) @IsInt() variant_id?: number | null;
+  @IsOptional() @IsString() @MaxLength(200) variant_name?: string | null;
+  @Type(() => Number) @IsInt() @Min(1) @Max(1000) quantity: number;
+}
+
+export class EditOrderDto {
+  @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => EditOrderItemDto) items?: EditOrderItemDto[];
+  @IsOptional() @IsString() @MaxLength(120) delivery_area?: string;
+  @IsOptional() @IsString() @MaxLength(255) customer_name?: string;
+  @IsOptional() @IsString() @MaxLength(50) customer_phone?: string;
+  @IsOptional() @IsString() @MaxLength(1000) address?: string;
   @IsOptional() @IsBoolean() send_invoice?: boolean;
 }
 

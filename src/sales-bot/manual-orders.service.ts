@@ -19,7 +19,7 @@ import { SalesBotEngineService } from './sales-bot-engine.service';
 import { StockService } from '../reports/stock';
 import { fillOrderNo, orderNo } from '../bot-admin/order-number';
 
-export type ManualItem = { product_id: number; variant_id?: number | null; quantity: number };
+export type ManualItem = { product_id: number; variant_id?: number | null; variant_name?: string; quantity: number };
 
 /**
  * Orders and bookings the team adds from a chat (admin or the chat's agent). Only real catalog items: prices,
@@ -154,6 +154,81 @@ export class ManualOrdersService {
     const invoice = dto.send_invoice === false ? null
       : await this.botAdminService.sendInvoiceForCompany(companyId, order.id).catch((error: unknown) => ({ sent: false, message: error instanceof Error ? error.message : 'Invoice failed.' }));
     return { order_id: order.id, order_no: orderNo(order), total: quote.total, delivery_fee: quote.delivery_fee, invoice_sent: Boolean(invoice?.sent), invoice_message: invoice?.message ?? null };
+  }
+
+  /**
+   * The team edits an order: products (quantity, add, remove), address, name, phone, delivery area. Prices, delivery fee
+   * and stock are worked out again exactly like a new order. Shipped / delivered / cancelled orders are not changed.
+   * The change is saved in the order history (who + what) and goes live to every screen and to the shop's webhook.
+   */
+  async editOrder(user: AuthenticatedUser, orderId: number, dto: {
+    items?: Array<{ product_id: number; variant_id?: number | null; variant_name?: string | null; quantity: number }>; customer_name?: string; customer_phone?: string; address?: string; delivery_area?: string; send_invoice?: boolean;
+  }) {
+    const companyId = Number(user.company_id);
+    const order = await this.orderRepository.findOne({ where: { id: orderId, company_id: companyId }, relations: ['items', 'channelUser'] });
+    if (!order) throw new NotFoundException('Order not found.');
+    const company = await this.companyRepository.findOne({ where: { id: companyId } });
+    const isAdmin = Number(company?.admin_user_id) === Number(user.id) || user.role === 'supervisor';
+    if (!isAdmin) {
+      const [chat] = await this.conversationRepository.query(
+        `SELECT assigned_agent_id FROM bot_conversation WHERE bot_channel_user_id = $1 ORDER BY id DESC LIMIT 1`, [order.bot_channel_user_id]);
+      if (Number(chat?.assigned_agent_id) !== Number(user.id) && Number(order.agent_id) !== Number(user.id)) {
+        throw new ForbiddenException('You can only edit orders of your own customers.');
+      }
+    }
+    if (['Shipped', 'Delivered', 'Cancelled'].includes(order.status)) {
+      throw new BadRequestException(`Order #${orderNo(order)} is ${order.status} – it cannot be edited now.`);
+    }
+    const author = (user.name || '').trim() || `User #${user.id}`;
+    const describe = (items: Array<{ quantity: number | string; product_name: string; variant_text?: string | null; variant_name?: string | null }>) =>
+      items.map((item) => `${Number(item.quantity)} x ${item.product_name}${(item.variant_text ?? item.variant_name) ? ` (${item.variant_text ?? item.variant_name})` : ''}`).join(', ') || '—';
+    const changes: string[] = [];
+    const beforeItems = describe(order.items ?? []);
+
+    const items: ManualItem[] = (dto.items ?? (order.items ?? []).map((item) => ({ product_id: Number(item.product_id), variant_name: item.variant_text, quantity: Number(item.quantity) })))
+      .map((item) => ({ product_id: Number(item.product_id), variant_id: item.variant_id ?? null, variant_name: item.variant_name ?? undefined, quantity: Number(item.quantity) }));
+    if (!items.length) throw new BadRequestException('An order needs at least one product. To stop it, cancel the order.');
+    const area = dto.delivery_area !== undefined ? dto.delivery_area : order.delivery_area;
+    const quote = await this.quote(user, items as ManualItem[], area);
+    if (dto.items) {
+      await this.orderItemRepository.delete({ order_id: order.id });
+      for (const item of quote.items) {
+        await this.orderItemRepository.save(this.orderItemRepository.create({
+          order_id: order.id, product_id: item.product_id, product_name: item.product_name, variant_text: item.variant_name || null,
+          quantity: item.quantity, unit_price: item.unit_price, total_price: item.total_price,
+        }));
+      }
+      const afterItems = describe(quote.items);
+      if (afterItems !== beforeItems) changes.push(`items: ${beforeItems} → ${afterItems}`);
+    }
+    const text = (value: string | undefined) => (value === undefined ? undefined : value.trim());
+    const address = text(dto.address);
+    const name = text(dto.customer_name);
+    const phone = dto.customer_phone === undefined ? undefined : dto.customer_phone.replace(/[^\d+]/g, '');
+    if (address !== undefined && address !== (order.address ?? '')) { changes.push(`address: ${address || '—'}`); order.address = address || null; }
+    if (name !== undefined && name !== (order.customer_name ?? '')) { changes.push(`name: ${name || '—'}`); order.customer_name = name.slice(0, 255); }
+    if (phone !== undefined && phone !== (order.customer_phone ?? '')) { changes.push(`phone: ${phone || '—'}`); order.customer_phone = phone.slice(0, 50); }
+    if ((quote.area ?? null) !== (order.delivery_area ?? null)) changes.push(`area: ${quote.area ?? '—'}`);
+    const oldTotal = Number(order.total_amount);
+    order.total_amount = quote.total;
+    order.delivery_fee = quote.delivery_fee;
+    order.delivery_area = quote.area ?? order.delivery_area;
+    order.total_weight_kg = quote.weight_kg || null;
+    if (oldTotal !== quote.total) changes.push(`total: Rs ${oldTotal.toLocaleString()} → Rs ${quote.total.toLocaleString()}`);
+    if (!changes.length) return { order_id: order.id, order_no: orderNo(order), changed: false, total: quote.total };
+    order.admin_note = [order.admin_note?.trim(), `✏️ Edited by ${author}: ${changes.join(' · ')}`].filter(Boolean).join('\n').slice(0, 4000);
+    delete (order as Partial<BotOrder>).items;
+    const saved = await this.orderRepository.save(order);   // save → live update on every screen + the shop's webhook
+    await this.historyRepository.save(this.historyRepository.create({
+      order_id: order.id, status: saved.status, message: `Order edited by ${author}: ${changes.join(' · ')}`.slice(0, 2000),
+      changed_by_user_id: Number(user.id) || null, changed_by_name: author.slice(0, 120), note: null,
+    }));
+    await this.stock?.syncOrderSafe(order.id);
+    const invoice = dto.send_invoice
+      ? await this.botAdminService.sendInvoiceForCompany(companyId, order.id).catch((error: unknown) => ({ sent: false, message: error instanceof Error ? error.message : 'Invoice failed.' }))
+      : null;
+    return { order_id: order.id, order_no: orderNo(saved), changed: true, changes, total: quote.total, delivery_fee: quote.delivery_fee,
+      invoice_sent: Boolean(invoice?.sent), invoice_message: invoice?.message ?? null };
   }
 
   async createBooking(user: AuthenticatedUser, conversationId: number, dto: {
