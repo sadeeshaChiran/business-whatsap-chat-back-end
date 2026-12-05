@@ -16,7 +16,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { existsSync, readFileSync } from 'fs';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface';
 import { Company } from '../company/entities/company.entity';
 import { CreateBotTrainingDto } from './dto/create-bot-training.dto';
@@ -146,6 +146,9 @@ export function followUpView(conversation: BotConversation) {
  * Chat search: the text for ILIKE ("%nim%"), and for numbers the digits without a leading 0 / 94
  * so "077 123 4567", "0771234567" and "94771234567" find the same chat.
  */
+/** Orders page query (all optional; `page` switches the answer to { items, total, page, size, counts }). */
+export type OrderListQuery = { page?: string; size?: string; q?: string; status?: string; agent?: string; from?: string; to?: string };
+
 export function chatSearch(search?: string | null): { text: string; digits: string | null } | null {
   const term = String(search ?? '').trim().slice(0, 60);
   if (term.length < 2) return null;
@@ -3857,8 +3860,81 @@ export class BotAdminService {
     return { id, removed: true };
   }
 
-  async getOrders(user: AuthenticatedUser) {
+  /**
+   * Orders page with pages + filters (search name / number / order no, status, agent, date range).
+   * Each order also gets `repeat_orders`: the same customer's other orders within 24 hours (double-order check).
+   * `scope` limits the rows (an agent: only his customers' orders).
+   */
+  private async orderPage(companyId: number, query: OrderListQuery,
+    scope?: { sql: string; params: Record<string, unknown> }) {
+    const page = Math.max(1, Math.floor(Number(query.page) || 1));
+    const size = Math.min(100, Math.max(10, Math.floor(Number(query.size) || 25)));
+    const statuses = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
+    const base = () => {
+      const qb = this.orderRepository.createQueryBuilder('o')
+        .leftJoin('o.channelUser', 'channelUser')
+        .where('CAST(o.company_id AS BIGINT) = CAST(:companyId AS BIGINT)', { companyId });
+      if (scope) qb.andWhere(scope.sql, scope.params);
+      const term = String(query.q ?? '').trim().replace(/^#/, '');
+      const find = chatSearch(term);
+      if (/^\d{1,5}$/.test(term)) {
+        // a short number: the order number, or a part of the phone
+        qb.andWhere(`(COALESCE(o.order_no, o.id) = :orderNo OR o.customer_phone LIKE :part OR channelUser.external_user_id LIKE :part)`,
+          { orderNo: Number(term), part: `%${term}%` });
+      } else if (find) {
+        qb.andWhere(`(o.customer_name ILIKE :findText OR o.customer_phone ILIKE :findText OR channelUser.display_name ILIKE :findText
+            OR channelUser.external_user_id ILIKE :findText
+            ${find.digits ? `OR regexp_replace(COALESCE(o.customer_phone, ''), '[^0-9]', '', 'g') LIKE :findDigits OR channelUser.external_user_id LIKE :findDigits` : ''})`,
+        { findText: find.text, findDigits: find.digits });
+      }
+      const agent = String(query.agent ?? '').trim();
+      if (agent === 'none') qb.andWhere('o.agent_id IS NULL');
+      else if (/^\d+$/.test(agent)) qb.andWhere('o.agent_id = :filterAgent', { filterAgent: Number(agent) });
+      const day = (value?: string) => (/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? '')) ? String(value) : null);
+      const localDay = `((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Colombo')::date`;
+      if (day(query.from)) qb.andWhere(`${localDay} >= CAST(:fromDay AS date)`, { fromDay: day(query.from) });
+      if (day(query.to)) qb.andWhere(`${localDay} <= CAST(:toDay AS date)`, { toDay: day(query.to) });
+      return qb;
+    };
+
+    // counts per status (with the other filters) for the status tabs
+    const countRows: Array<{ status: string; n: string }> = await base()
+      .select('o.status', 'status').addSelect('COUNT(*)', 'n').groupBy('o.status').getRawMany();
+    const counts: Record<string, number> = { All: 0 };
+    for (const row of countRows) { counts[row.status] = Number(row.n); counts.All += Number(row.n); }
+
+    const listQb = base();
+    if (statuses.includes(String(query.status))) listQb.andWhere('o.status = :status', { status: query.status });
+    const total = statuses.includes(String(query.status)) ? counts[String(query.status)] ?? 0 : counts.All;
+    const idRows: Array<{ id: string }> = await listQb.select('o.id', 'id')
+      .orderBy('o.id', 'DESC').offset((page - 1) * size).limit(size).getRawMany();
+    const ids = idRows.map((row) => Number(row.id));
+    const rows = ids.length
+      ? await this.orderRepository.find({ where: { id: In(ids) }, relations: ['channelUser', 'items', 'statusHistory'], order: { id: 'DESC' } })
+      : [];
+
+    // the same customer's other orders within 24 hours of each order (not cancelled)
+    const repeats = new Map<number, Array<{ id: number; order_no: number | null; created_at: Date; status: string }>>();
+    if (ids.length) {
+      const pairs: Array<{ order_id: string; id: string; order_no: number | null; created_at: Date; status: string }> = await this.orderRepository.query(
+        `SELECT a.id AS order_id, b.id, b.order_no, b.created_at, b.status
+           FROM bot_order a JOIN bot_order b ON b.bot_channel_user_id = a.bot_channel_user_id AND b.company_id = a.company_id AND b.id <> a.id
+          WHERE a.id = ANY($1::int[]) AND b.status <> 'Cancelled' AND a.status <> 'Cancelled'
+            AND b.created_at BETWEEN a.created_at - INTERVAL '24 hours' AND a.created_at + INTERVAL '24 hours'
+          ORDER BY b.id DESC`, [ids]).catch(() => []);
+      for (const pair of pairs) {
+        const list = repeats.get(Number(pair.order_id)) ?? [];
+        list.push({ id: Number(pair.id), order_no: pair.order_no, created_at: pair.created_at, status: pair.status });
+        repeats.set(Number(pair.order_id), list);
+      }
+    }
+    const items = (await this.withConversationIds(companyId, rows)).map((order) => ({ ...order, repeat_orders: repeats.get(Number(order.id)) ?? [] }));
+    return { items, total, page, size, counts };
+  }
+
+  async getOrders(user: AuthenticatedUser, query?: OrderListQuery) {
     await this.assertManagerAccess(user);
+    if (query?.page) return this.orderPage(Number(user.company_id), query);
     const orders = await this.orderRepository.find({
       where: { company_id: user.company_id },
       relations: ['channelUser', 'items', 'statusHistory'],
@@ -3885,7 +3961,7 @@ export class BotAdminService {
    * Orders for clients currently assigned to this agent (pending/active chats only).
    * Does not change admin order listing or mutations.
    */
-  async getAgentOrders(user: AuthenticatedUser) {
+  async getAgentOrders(user: AuthenticatedUser, query?: OrderListQuery) {
     const agentId = Number(user.id);
     const companyId = Number(user.company_id);
     if (!Number.isFinite(companyId) || companyId <= 0) {
@@ -3905,6 +3981,14 @@ export class BotAdminService {
         WHERE oc.bot_channel_user_id = o.bot_channel_user_id
           AND oc.id = (SELECT MAX(oc2.id) FROM bot_conversation oc2 WHERE oc2.bot_channel_user_id = o.bot_channel_user_id)
           AND oc.assigned_agent_id IS NOT NULL AND CAST(oc.assigned_agent_id AS BIGINT) <> CAST(:agentId AS BIGINT))`;
+    if (query?.page) {
+      return this.orderPage(companyId, query, {
+        sql: channelUserIds.length
+          ? `(o.bot_channel_user_id IN (:...channelUserIds) OR (o.agent_id = :agentId AND ${notOtherAgents}))`
+          : `(o.agent_id = :agentId AND ${notOtherAgents})`,
+        params: { channelUserIds, agentId },
+      });
+    }
     return this.orderRepository
       .createQueryBuilder('o')
       .leftJoinAndSelect('o.channelUser', 'channelUser')
@@ -5236,7 +5320,96 @@ export class BotAdminService {
     note.checked_at = checked ? new Date() : null;
     note.checked_by_user_id = checked ? Number(user.id) : null;
     const saved = await this.customerNoteRepository.save(note);
+    if (checked) await this.botBackOnAfterNotes(companyId, [saved]);
     return this.mapCustomerNote(saved);
+  }
+
+  /** "Mark all as checked": several notes at once (a customer's popup, or ticked rows on the Notes page). */
+  async setCustomerNotesChecked(user: AuthenticatedUser, noteIds: number[], checked: boolean) {
+    const companyId = this.requireUserCompanyId(user);
+    const ids = Array.from(new Set((noteIds ?? []).map(Number).filter((id) => Number.isInteger(id) && id > 0))).slice(0, 200);
+    if (!ids.length) return { updated: 0, notes: [] };
+    const notes = await this.customerNoteRepository.find({ where: { id: In(ids), company_id: companyId } });
+    const allowed = new Set<number>();
+    for (const channelUserId of new Set(notes.map((note) => Number(note.bot_channel_user_id)))) {
+      try {
+        await this.assertChannelUserNoteAccess(user, channelUserId);
+        allowed.add(channelUserId);
+      } catch { /* not this agent's customer: skipped */ }
+    }
+    const saved: BotCustomerNote[] = [];
+    for (const note of notes.filter((row) => allowed.has(Number(row.bot_channel_user_id)))) {
+      if (Boolean(note.checked_by_admin) === checked) continue;
+      note.checked_by_admin = checked;
+      note.checked_at = checked ? new Date() : null;
+      note.checked_by_user_id = checked ? Number(user.id) : null;
+      saved.push(await this.customerNoteRepository.save(note));
+    }
+    if (checked) await this.botBackOnAfterNotes(companyId, saved);
+    return { updated: saved.length, notes: saved.map((note) => this.mapCustomerNote(note)) };
+  }
+
+  /**
+   * The bot handed a customer to a person. When the team has checked that handoff note and no note of the customer is
+   * left unchecked, the bot is on again for that customer (whether the handoff or an agent switched it off).
+   */
+  private async botBackOnAfterNotes(companyId: number, checkedNotes: BotCustomerNote[]) {
+    try {
+      const handoff = checkedNotes.filter((note) => note.created_by_user_id == null && String(note.content ?? '').startsWith('🙋'));
+      if (!handoff.length) return;
+      // the team checked the bot's "a person is needed" note → the bot answers this customer again (also when it was switched off for him)
+      for (const channelUserId of new Set(handoff.map((note) => Number(note.bot_channel_user_id)))) {
+        const [open] = await this.customerNoteRepository.query(
+          `SELECT 1 FROM bot_customer_note WHERE company_id = $1 AND bot_channel_user_id = $2 AND COALESCE(checked_by_admin, FALSE) = FALSE LIMIT 1`,
+          [companyId, channelUserId]);
+        if (open) continue;
+        const result = await this.channelUserRepository.update({ id: channelUserId, company_id: companyId, bot_enabled: false },
+          { bot_enabled: true, manual_mode: false });
+        if (result.affected) {
+          this.pusherService.trigger(`company-${companyId}`, 'conversation_updated', { channel_user_id: channelUserId, bot_enabled: true, reason: 'notes_checked' });
+        }
+      }
+    } catch (error) {
+      console.warn(`bot back on after notes skipped: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * Menu badges: chats with unread customer messages, unchecked notes, pending orders.
+   * Agents: only their own customers. Cheap counts – the menu asks again on live events.
+   */
+  async getBadges(user: AuthenticatedUser) {
+    const companyId = this.requireUserCompanyId(user);
+    const company = await this.getCompanyForUser(user);
+    if (!company || Number(company.id) !== companyId) throw new ForbiddenException('Company not found.');
+    const admin = this.managesAll(user, company);
+    const agentId = Number(user.id);
+    const q = (sql: string, params: unknown[]) => this.customerNoteRepository.query(sql, params).then((rows: Array<{ n: number }>) => Number(rows?.[0]?.n ?? 0)).catch(() => 0);
+    if (admin) {
+      const [chats, notes, orders] = await Promise.all([
+        q(`SELECT COUNT(*)::int AS n FROM bot_conversation c JOIN bot_channel_user u ON u.id = c.bot_channel_user_id
+            WHERE u.company_id = $1 AND COALESCE(u.system_kind, '') <> 'system' AND c.status <> 'closed'
+              AND c.last_message_at > NOW() - INTERVAL '7 days'
+              AND EXISTS (SELECT 1 FROM bot_message m WHERE m.conversation_id = c.id AND m.direction::text = 'inbound'
+                AND m.created_at > GREATEST(COALESCE(c.admin_last_read_at::timestamp, 'epoch'), COALESCE(c.agent_last_read_at::timestamp, 'epoch'))
+                AND NOT EXISTS (SELECT 1 FROM bot_message o WHERE o.conversation_id = c.id AND o.direction::text = 'outbound' AND o.id > m.id))`, [companyId]),
+        q(`SELECT COUNT(*)::int AS n FROM bot_customer_note WHERE company_id = $1 AND COALESCE(checked_by_admin, FALSE) = FALSE
+            AND created_at > NOW() - INTERVAL '30 days'`, [companyId]),
+        q(`SELECT COUNT(*)::int AS n FROM bot_order WHERE company_id = $1 AND status = 'Pending'`, [companyId]),
+      ]);
+      return { chats, notes, orders };
+    }
+    const mine = await this.agentClientIds(companyId, agentId);
+    const [chats, notes, orders] = await Promise.all([
+      q(`SELECT COUNT(*)::int AS n FROM bot_conversation c
+          WHERE c.assigned_agent_id = $1 AND c.status IN ('pending', 'active')
+            AND (c.status = 'pending' OR EXISTS (SELECT 1 FROM bot_message m WHERE m.conversation_id = c.id AND m.direction::text = 'inbound'
+              AND m.created_at::timestamptz > COALESCE(c.agent_last_read_at, c.assigned_at::timestamptz, 'epoch'::timestamptz)))`, [agentId]),
+      mine.length ? q(`SELECT COUNT(*)::int AS n FROM bot_customer_note WHERE company_id = $1 AND bot_channel_user_id = ANY($2::int[])
+          AND COALESCE(checked_by_admin, FALSE) = FALSE`, [companyId, mine]) : Promise.resolve(0),
+      mine.length ? q(`SELECT COUNT(*)::int AS n FROM bot_order WHERE company_id = $1 AND bot_channel_user_id = ANY($2::int[]) AND status = 'Pending'`, [companyId, mine]) : Promise.resolve(0),
+    ]);
+    return { chats, notes, orders };
   }
 
   async sendCustomerNote(user: AuthenticatedUser, noteId: number) {

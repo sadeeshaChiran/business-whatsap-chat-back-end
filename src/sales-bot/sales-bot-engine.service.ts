@@ -2536,6 +2536,10 @@ export class SalesBotEngineService implements OnModuleInit {
     if (fresh && (fresh.status === 'open' || fresh.assigned_agent_id == null)) {
       await this.agentRoutingService.assignConversationRoundRobin(companyId, conversation.id).catch((error: unknown) =>
         this.logger.warn(`handoff routing failed: ${error instanceof Error ? error.message : String(error)}`));
+    } else if (fresh) {
+      // the chat's agent is offline: an online agent gets it (back to him later if untouched)
+      await this.agentRoutingService.coverIfAgentOffline(companyId, conversation.id).catch((error: unknown) =>
+        this.logger.warn(`handoff cover failed: ${error instanceof Error ? error.message : String(error)}`));
     }
     this.pusherService.trigger(`company-${companyId}`, 'conversation_updated', { conversation_id: conversation.id, handoff: reason });
   }

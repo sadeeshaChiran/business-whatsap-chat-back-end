@@ -23,7 +23,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { AdminOnly } from '../auth/decorators/roles.decorator';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface';
-import { BotAdminService } from './bot-admin.service';
+import { BotAdminService, type OrderListQuery } from './bot-admin.service';
 import { CreateBotTrainingDto } from './dto/create-bot-training.dto';
 import { UpdateBotTrainingDto } from './dto/update-bot-training.dto';
 import { BotUsersQueryDto } from './dto/bot-users-query.dto';
@@ -394,8 +394,8 @@ export class BotAdminController {
 
   /** Orders for clients currently assigned to this agent only */
   @Get('agent/orders')
-  getAgentOrders(@CurrentUser() user: AuthenticatedUser) {
-    return this.botAdminService.getAgentOrders(user);
+  getAgentOrders(@CurrentUser() user: AuthenticatedUser, @Query() query: OrderListQuery) {
+    return this.botAdminService.getAgentOrders(user, query);
   }
 
   /** Toggle logged-in agent online/offline */
@@ -470,8 +470,8 @@ export class BotAdminController {
   }
 
   @Get('orders')
-  getOrders(@CurrentUser() user: AuthenticatedUser) {
-    return this.botAdminService.getOrders(user);
+  getOrders(@CurrentUser() user: AuthenticatedUser, @Query() query: OrderListQuery) {
+    return this.botAdminService.getOrders(user, query);
   }
 
   @Post('orders')
@@ -595,6 +595,21 @@ export class BotAdminController {
       payload.bot_channel_user_id,
       payload.content,
     );
+  }
+
+  /** Several notes at once: { ids: number[], checked?: boolean } */
+  @Post('notes/check')
+  setCustomerNotesChecked(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() payload: { ids?: number[]; checked?: boolean },
+  ) {
+    return this.botAdminService.setCustomerNotesChecked(user, Array.isArray(payload?.ids) ? payload.ids : [], payload?.checked !== false);
+  }
+
+  /** Menu badges: { chats, notes, orders } */
+  @Get('badges')
+  getBadges(@CurrentUser() user: AuthenticatedUser) {
+    return this.botAdminService.getBadges(user);
   }
 
   @Patch('notes/:id/check')

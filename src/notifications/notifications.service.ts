@@ -3,10 +3,11 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface';
 import { NotificationsQueryDto } from './dto/notifications-query.dto';
+import { openingWindow } from '../sales-bot/booking-slots';
 
 type NotificationType = 'REMINDER' | 'RISK' | 'INFO';
 type NotificationPriority = 'LOW' | 'MEDIUM' | 'HIGH';
-type RelatedEntityType = 'order' | 'conversation' | 'queue' | 'stock' | null;
+type RelatedEntityType = 'order' | 'conversation' | 'queue' | 'stock' | 'note' | null;
 
 export type NotificationItem = {
   id: string;
@@ -86,11 +87,12 @@ export class NotificationsService {
     const cached = this.feedCache.get(user.id);
     if (cached && cached.expiresAt > Date.now()) return cached.items;
 
-    const [botAlerts, workload] = await Promise.all([
+    const [botAlerts, workload, notes] = await Promise.all([
       this.salesBotNotifications(user),
       user.role === 'admin' || user.role === 'supervisor' ? this.queueNotification(user) : this.agentPendingNotification(user),
+      this.notesReminder(user),
     ]);
-    const items = [...workload, ...botAlerts]
+    const items = [...notes, ...workload, ...botAlerts]
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
       .slice(0, 30);
     if (this.feedCache.size > 2000) this.feedCache.clear();
@@ -193,6 +195,49 @@ export class NotificationsService {
           priority: 'HIGH',
           createdAt: row?.oldest ? new Date(row.oldest) : new Date(),
           relatedEntityType: 'conversation',
+        }),
+      ];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Notes nobody has checked yet (older than 15 minutes) come back as a reminder every hour – only in the shop's
+   * working hours (Sales bot → opening hours; 8am–8pm when not set), so a note written at night is shown in the morning.
+   * Agents: notes of their own customers.
+   */
+  private async notesReminder(user: AuthenticatedUser): Promise<NotificationItem[]> {
+    try {
+      const [settings] = await this.dataSource.query(`SELECT opening_hours FROM bot_sales_settings WHERE company_id = $1`, [user.company_id]);
+      const window = openingWindow(settings?.opening_hours);
+      const local = new Date(Date.now() + 330 * 60_000); // Sri Lanka time
+      const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
+      if (minutes < window.open || minutes >= window.close) return [];
+      const manager = user.role === 'admin' || user.role === 'supervisor';
+      const [row] = await this.dataSource.query(
+        `SELECT COUNT(*)::int AS n, MIN(n.created_at) AS oldest
+           FROM bot_customer_note n
+          WHERE n.company_id = $1 AND COALESCE(n.checked_by_admin, FALSE) = FALSE
+            AND n.created_at < NOW() - INTERVAL '15 minutes' AND n.created_at > NOW() - INTERVAL '14 days'
+            AND ($2::bigint IS NULL OR EXISTS (
+                  SELECT 1 FROM bot_conversation c
+                   WHERE c.id = (SELECT MAX(c2.id) FROM bot_conversation c2 WHERE c2.bot_channel_user_id = n.bot_channel_user_id)
+                     AND c.assigned_agent_id = $2))`,
+        [user.company_id, manager ? null : user.id],
+      );
+      const count = Number(row?.n ?? 0);
+      if (!count) return [];
+      const hour = local.toISOString().slice(0, 13);
+      return [
+        this.item({
+          id: `notes-${user.id}-${hour}-${count}`,
+          type: 'REMINDER',
+          title: count === 1 ? '1 customer note is not checked yet' : `${count} customer notes are not checked yet`,
+          message: 'Open Customer notes, do what they ask and mark them checked.',
+          priority: 'HIGH',
+          createdAt: new Date(),
+          relatedEntityType: 'note',
         }),
       ];
     } catch {
