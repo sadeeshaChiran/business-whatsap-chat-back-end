@@ -4,7 +4,8 @@
  * max_agents, max_products and max_services are columns of platform_package.
  */
 export type LimitKind = 'feature' | 'number';
-export type LimitDefinition = { key: string; label: string; kind: LimitKind; group: string; description: string };
+/** defaultOff: a package that never saved this key does NOT have it (paid add-ons on chosen packages only) */
+export type LimitDefinition = { key: string; label: string; kind: LimitKind; group: string; description: string; defaultOff?: boolean };
 
 export const LIMIT_CATALOG: LimitDefinition[] = [
   { key: 'messenger', label: 'Messenger', kind: 'feature', group: 'Channels', description: 'Connect a Facebook Page; the AI replies on Messenger.' },
@@ -24,6 +25,8 @@ export const LIMIT_CATALOG: LimitDefinition[] = [
   { key: 'whatsapp_numbers', label: 'WhatsApp numbers', kind: 'number', group: 'Channels', description: 'How many WhatsApp numbers one company can connect (sales, support, wholesale …). Empty = unlimited.' },
   { key: 'credits_unlock', label: 'Bought credits open Messenger, Instagram & comments', kind: 'feature', group: 'Channels', description: 'When this package has Messenger / Instagram / Social switched off, buying credits switches them on while the credits are valid.' },
   { key: 'sms_free_per_month', label: 'Free SMS credits per month', kind: 'number', group: 'Marketing', description: 'Agent Metra SMS: 1 credit = 1 SMS (160 English / 70 Sinhala characters). Empty or 0 = none – the business buys SMS packs.' },
+  { key: 'ai_helper', label: 'AI Helper', kind: 'feature', group: 'AI', defaultOff: true, description: 'Teach the bot by WhatsApp or in the system (voice, document, photo, text) with a confirm step, ask about sales and chats, weekly / monthly summary. Uses AI Helper credits.' },
+  { key: 'ai_helper_credits_per_month', label: 'Free AI Helper credits per month', kind: 'number', group: 'AI', description: 'AI Helper credits that come with the package every month (not carried over). Empty or 0 = none – the business buys AI Helper packs.' },
   { key: 'mobile_app', label: 'Mobile app', kind: 'feature', group: 'Apps', description: 'Use the Agent Metra Android / iPhone app.' },
 ];
 
@@ -41,7 +44,7 @@ export function resolveLimits(pkg: { limits?: Record<string, unknown> | null; ma
   const numbers: Record<string, number | null> = {};
   for (const item of LIMIT_CATALOG) {
     const value = raw[item.key];
-    if (item.kind === 'feature') features[item.key] = pkg ? value !== false : false;
+    if (item.kind === 'feature') features[item.key] = pkg ? (value === undefined || value === null ? !item.defaultOff : value !== false) : false;
     else numbers[item.key] = value === null || value === undefined || value === '' ? null : Math.max(0, Number(value) || 0);
   }
   return {

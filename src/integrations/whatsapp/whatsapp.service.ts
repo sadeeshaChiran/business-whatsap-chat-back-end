@@ -22,6 +22,7 @@ import { MetaAdapter } from './adapters/meta.adapter';
 import { WhatsappProviderFactory } from './whatsapp-provider.factory';
 import { contentFromMetaMessage, findMetaRawMessage, type InboundRow } from './meta-inbound-content.util';
 import { linkQuotedReply, quotedFromEvolutionBody, quotedFromMetaMessage } from '../../common/message-reply';
+import { HelperWebhook } from '../../ai-helper/helper-webhook';
 
 @Injectable()
 export class WhatsappService {
@@ -100,6 +101,8 @@ export class WhatsappService {
   }
 
   async processInboundWebhook(body: unknown) {
+    // the Agent Metra AI Helper number (owners teach their bot there): never a business inbox
+    if (await HelperWebhook.take(body)) return { accepted: true, ai_helper: true };
     // WhatsApp Business app + Cloud API on one number: messages sent from the phone, past chats, phone contacts
     const coexistence = await this.coexistence?.handle(body).catch((error: unknown) => {
       this.logger.warn(`coexistence webhook failed: ${error instanceof Error ? error.message : String(error)}`);

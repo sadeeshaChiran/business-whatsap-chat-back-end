@@ -1,6 +1,6 @@
 import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
 
-export type PaymentKind = 'subscription' | 'token_pack' | 'sms_pack';
+export type PaymentKind = 'subscription' | 'token_pack' | 'sms_pack' | 'ai_helper_pack';
 export type PaymentMethod = 'payhere' | 'bank_transfer' | 'manual' | 'paypal' | 'paymentslk';
 /**
  * pending            – created, waiting for PayHere or for the bank slip
@@ -36,6 +36,13 @@ export class PlatformPayment {
   /** SMS credits promised at checkout */
   @Column({ type: 'int', nullable: true })
   sms_credits: number | null;
+
+  /** AI Helper pack and the credits promised at checkout */
+  @Column({ type: 'int', nullable: true })
+  ai_helper_pack_id: number | null;
+
+  @Column({ type: 'int', nullable: true })
+  ai_helper_credits: number | null;
 
   @Column({ type: 'varchar', length: 255, default: '' })
   description: string;

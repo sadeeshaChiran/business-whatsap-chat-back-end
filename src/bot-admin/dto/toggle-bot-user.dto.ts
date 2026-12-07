@@ -5,6 +5,11 @@ export class ToggleBotUserDto {
   @IsBoolean()
   manual_mode?: boolean;
 
+  /** true = bot off for good for this customer (never back on by itself); false = only lift "for good" */
+  @IsOptional()
+  @IsBoolean()
+  forever?: boolean;
+
   @IsOptional()
   @IsString()
   @MaxLength(255)

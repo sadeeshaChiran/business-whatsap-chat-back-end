@@ -98,6 +98,9 @@ const MIGRATION_FILES = [
   // after the order tables exist (fresh installs too)
   'supabase_order_waiting_status.sql',
   'supabase_open_api_updated.sql',
+  'supabase_ai_helper.sql',
+  'supabase_ai_reports.sql',
+  'supabase_bot_off_forever.sql',
 ] as const;
 
 function migrationDir(): string | null {

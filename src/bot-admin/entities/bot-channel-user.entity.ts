@@ -50,6 +50,16 @@ export class BotChannelUser {
   @Column({ type: 'boolean', default: false })
   manual_mode: boolean;
 
+  /** the bot is off for good for this customer: nothing switches it back on by itself (only a person, by switching it on) */
+  @Column({ type: 'boolean', default: false })
+  bot_off_forever: boolean;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  bot_off_forever_at: Date | null;
+
+  @Column({ type: 'bigint', nullable: true })
+  bot_off_forever_by: number | null;
+
   /** 'system' = OTP / service sender, kept apart for admins (no agent, no AI) · 'normal' = an admin said it is a customer */
   @Column({ type: 'varchar', length: 10, nullable: true })
   system_kind: string | null;
