@@ -81,6 +81,7 @@ type CompanyContactChannelUser = {
   language: string;
   bot_enabled: boolean;
   manual_mode: boolean;
+  bot_off_forever?: boolean;
   last_seen_at: Date | string | null;
   /** the company's WhatsApp number this customer writes to (several numbers) */
   whatsapp_channel_id?: number | null;
@@ -1578,6 +1579,7 @@ export class BotAdminService {
       language: channelUser?.language ?? 'English',
       bot_enabled: channelUser?.bot_enabled ?? true,
       manual_mode: channelUser?.manual_mode ?? false,
+      bot_off_forever: channelUser?.bot_off_forever === true,
       last_seen_at:
         channelUser?.last_seen_at ??
         row.customer.last_seen_at ??
@@ -1692,6 +1694,29 @@ export class BotAdminService {
       }
     }
 
+    // Off for good: works without a package / with the bot off for the company (it only stops the bot).
+    if (payload.forever === true) {
+      channelUser.bot_enabled = false;
+      channelUser.manual_mode = true;
+      channelUser.bot_off_forever = true;
+      channelUser.bot_off_forever_at = new Date();
+      channelUser.bot_off_forever_by = Number(user.id) || null;
+      const off = await this.channelUserRepository.save(channelUser);
+      await this.conversationRepository.query(
+        `UPDATE bot_conversation SET followup_status = 'off', followup_due_at = NULL WHERE bot_channel_user_id = $1 AND COALESCE(followup_status, '') <> 'off'`, [off.id]);
+      this.pusherService.trigger(`company-${user.company_id}`, 'conversation_updated', { channel_user_id: off.id, bot_enabled: false, bot_off_forever: true });
+      return { id: off.id, bot_enabled: false, manual_mode: true, bot_off_forever: true };
+    }
+    if (payload.forever === false && payload.manual_mode === undefined) {
+      // only lift "for good": the bot stays off (normal off) until someone switches it on
+      channelUser.bot_off_forever = false;
+      channelUser.bot_off_forever_at = null;
+      channelUser.bot_off_forever_by = null;
+      const lifted = await this.channelUserRepository.save(channelUser);
+      this.pusherService.trigger(`company-${user.company_id}`, 'conversation_updated', { channel_user_id: lifted.id, bot_enabled: lifted.bot_enabled, bot_off_forever: false });
+      return { id: lifted.id, bot_enabled: lifted.bot_enabled, manual_mode: lifted.manual_mode, bot_off_forever: false };
+    }
+
     if (!(await this.planService.planAllowsBot(company.plan))) {
       throw new ForbiddenException('AI replies need an active package.');
     }
@@ -1703,6 +1728,12 @@ export class BotAdminService {
       : !payload.manual_mode;
     channelUser.bot_enabled = nextBotEnabled;
     channelUser.manual_mode = !nextBotEnabled;
+    // a person switching the bot ON again also ends "off for good"
+    if (nextBotEnabled) {
+      channelUser.bot_off_forever = false;
+      channelUser.bot_off_forever_at = null;
+      channelUser.bot_off_forever_by = null;
+    }
 
     const saved = await this.channelUserRepository.save(channelUser);
     if (saved.bot_enabled) {
@@ -1719,6 +1750,7 @@ export class BotAdminService {
       id: saved.id,
       bot_enabled: saved.bot_enabled,
       manual_mode: saved.manual_mode,
+      bot_off_forever: saved.bot_off_forever === true,
     };
   }
 
@@ -1815,6 +1847,7 @@ export class BotAdminService {
               platform: conv.channelUser.platform,
               bot_enabled: conv.channelUser.bot_enabled,
               manual_mode: conv.channelUser.manual_mode,
+              bot_off_forever: conv.channelUser.bot_off_forever === true,
             }
           : null,
         conversation: {
@@ -2027,6 +2060,7 @@ export class BotAdminService {
           language: channelUser.language,
           bot_enabled: channelUser.bot_enabled,
           manual_mode: channelUser.manual_mode,
+          bot_off_forever: channelUser.bot_off_forever === true,
           last_seen_at: channelUser.last_seen_at,
           whatsapp_channel_id: channelUser.whatsapp_channel_id ?? null,
         },
@@ -2206,6 +2240,7 @@ export class BotAdminService {
       language: channelUser.language,
       bot_enabled: channelUser.bot_enabled,
       manual_mode: channelUser.manual_mode,
+      bot_off_forever: channelUser.bot_off_forever === true,
       last_seen_at: channelUser.last_seen_at,
       whatsapp_channel_id: channelUser.whatsapp_channel_id ?? null,
     });
@@ -2397,6 +2432,7 @@ export class BotAdminService {
                 language: matchedChannelUser.language,
                 bot_enabled: matchedChannelUser.bot_enabled,
                 manual_mode: matchedChannelUser.manual_mode,
+                bot_off_forever: matchedChannelUser.bot_off_forever === true,
                 last_seen_at:
                   matchedChannelUser.last_seen_at ?? chat.last_message_at,
               }
@@ -5462,7 +5498,7 @@ export class BotAdminService {
           `SELECT 1 FROM bot_customer_note WHERE company_id = $1 AND bot_channel_user_id = $2 AND COALESCE(checked_by_admin, FALSE) = FALSE LIMIT 1`,
           [companyId, channelUserId]);
         if (open) continue;
-        const result = await this.channelUserRepository.update({ id: channelUserId, company_id: companyId, bot_enabled: false },
+        const result = await this.channelUserRepository.update({ id: channelUserId, company_id: companyId, bot_enabled: false, bot_off_forever: false },
           { bot_enabled: true, manual_mode: false });
         if (result.affected) {
           this.pusherService.trigger(`company-${companyId}`, 'conversation_updated', { channel_user_id: channelUserId, bot_enabled: true, reason: 'notes_checked' });
