@@ -100,6 +100,7 @@ const MIGRATION_FILES = [
   'supabase_open_api_updated.sql',
   'supabase_ai_helper.sql',
   'supabase_ai_reports.sql',
+  'supabase_bot_off_forever.sql',
 ] as const;
 
 function migrationDir(): string | null {

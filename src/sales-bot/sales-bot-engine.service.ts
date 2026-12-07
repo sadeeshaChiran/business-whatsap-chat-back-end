@@ -531,6 +531,7 @@ export class SalesBotEngineService implements OnModuleInit {
           SELECT c.id AS conversation_id, cu.id AS channel_user_id, cu.company_id, s.bot_auto_on_hours AS hours, li.last_in
             FROM bot_sales_settings s
             JOIN bot_channel_user cu ON cu.company_id = s.company_id AND cu.bot_enabled = FALSE AND COALESCE(cu.system_kind, '') <> 'system'
+                                    AND COALESCE(cu.bot_off_forever, FALSE) = FALSE
             JOIN bot_conversation c ON c.bot_channel_user_id = cu.id AND c.status <> 'closed'
             JOIN LATERAL (SELECT MAX(m.created_at) AS last_in FROM bot_message m
                            WHERE m.conversation_id = c.id AND m.direction::text = 'inbound') li ON li.last_in IS NOT NULL
@@ -647,6 +648,8 @@ export class SalesBotEngineService implements OnModuleInit {
     // The owner answered from the WhatsApp Business phone app / Meta Business Suite (outside our inbox, so they cannot
     // see or switch off the bot): the bot steps back in this chat for a while, so two people never answer at once.
     if (!simulated && (await this.ownerRepliedRecently(conversation.id))) return false;
+    // switched off for good for this customer: nothing turns it on again by itself (also no follow-ups)
+    if (channelUser.bot_off_forever) return false;
     if (channelUser.bot_enabled) return true;
     // Never toggled by an agent (manual_mode false) → new customer: switch the bot on if the company wants that.
     if (!channelUser.manual_mode) {
