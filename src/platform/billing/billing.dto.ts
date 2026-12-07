@@ -2,8 +2,8 @@ import { Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, MaxLength, Min, MinLength } from 'class-validator';
 
 export class CheckoutDto {
-  @IsIn(['subscription', 'token_pack', 'sms_pack'])
-  kind: 'subscription' | 'token_pack' | 'sms_pack';
+  @IsIn(['subscription', 'token_pack', 'sms_pack', 'ai_helper_pack'])
+  kind: 'subscription' | 'token_pack' | 'sms_pack' | 'ai_helper_pack';
 
   @IsOptional() @Type(() => Number) @IsInt() @Min(1)
   package_id?: number;
@@ -17,6 +17,10 @@ export class CheckoutDto {
   /** Agent Metra SMS credits */
   @IsOptional() @Type(() => Number) @IsInt() @Min(1)
   sms_pack_id?: number;
+
+  /** AI Helper credits */
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1)
+  ai_helper_pack_id?: number;
 
   @IsIn(['payhere', 'bank_transfer', 'paypal', 'paymentslk'])
   method: 'payhere' | 'bank_transfer' | 'paypal' | 'paymentslk';

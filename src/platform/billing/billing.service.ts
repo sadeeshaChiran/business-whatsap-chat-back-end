@@ -19,6 +19,7 @@ import type { BankDetailsDto, CheckoutDto, PaypalRateDto, TokenPackDto } from '.
 import { PaymentsLkError, lkrCents, paymentsLk, paymentsLkConfig, paymentsLkEnabled, verifyPaymentsLkSignature } from './paymentslk';
 import { PaypalError, approveLink, marketUsdRate, paypal, paypalConfig, paypalEnabled, usd, verifyWebhook } from './paypal';
 import { addSmsCredits } from '../../sms/sms-wallet';
+import { addHelperCredits } from '../../ai-helper/helper-credits';
 import { renderInvoicePdf } from '../../bot-admin/invoice-pdf';
 import { cancelPayhereSubscription, checkoutHash, payhereAmount, payhereConfig, payhereEnabled, payhereStatus, verifyNotifySignature } from './payhere';
 
@@ -122,6 +123,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       })),
       token_packs: packs.map((pack) => ({ id: pack.id, name: pack.name, tokens: num(pack.tokens), credits: credits(num(pack.tokens)), price: num(pack.price), valid_days: pack.valid_days })),
       sms_packs: await this.smsPacks(companyId),
+      ai_helper_packs: await this.helperPacks(companyId),
       bank_details: bank,
       payhere_enabled: (await this.methodOn('payhere')),
       paypal: (await this.methodOn('paypal')) ? await this.paypalOffer() : { enabled: false, rate: null, markup_percent: 0 },
@@ -140,6 +142,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     return rows.map((row) => ({ id: num(row.id), name: String(row.name), credits: num(row.credits), price: num(row.price) }));
   }
 
+  /** AI Helper packs – only for packages with the AI Helper. */
+  private async helperPacks(companyId: number): Promise<Array<{ id: number; name: string; credits: number; price: number }>> {
+    if (!(await this.planService.hasFeature(companyId, 'ai_helper'))) return [];
+    const rows: Array<Record<string, unknown>> = await this.dataSource.query(`SELECT id, name, credits, price FROM ai_helper_pack WHERE is_active ORDER BY sort_order, id`).catch(() => []);
+    return rows.map((row) => ({ id: num(row.id), name: String(row.name), credits: num(row.credits), price: num(row.price) }));
+  }
+
   async checkout(user: AuthenticatedUser, dto: CheckoutDto) {
     const company = await this.adminCompany(user);
     const companyId = Number(company.id);
@@ -149,6 +158,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     let pack: TokenPack | null = null;
     let smsPackId: number | null = null;
     let smsCredits: number | null = null;
+    let helperPackId: number | null = null;
+    let helperCredits: number | null = null;
     let offerUsed = false;
     const cycle = dto.billing_cycle ?? 'monthly';
     if (dto.kind === 'subscription') {
@@ -166,6 +177,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       smsCredits = smsPack.credits;
       amount = smsPack.price;
       description = `${smsPack.name} – ${smsPack.credits.toLocaleString('en-US')} SMS credits`;
+    } else if (dto.kind === 'ai_helper_pack') {
+      const helperPack = (await this.helperPacks(companyId)).find((item) => item.id === Number(dto.ai_helper_pack_id));
+      if (!helperPack || !(helperPack.price > 0)) throw new BadRequestException('Choose an AI Helper pack.');
+      helperPackId = helperPack.id;
+      helperCredits = helperPack.credits;
+      amount = helperPack.price;
+      description = `${helperPack.name} – ${helperPack.credits.toLocaleString('en-US')} AI Helper credits`;
     } else {
       pack = dto.token_pack_id ? await this.packRepository.findOne({ where: { id: dto.token_pack_id, is_active: true } }) : null;
       if (!pack) throw new BadRequestException('Choose a token pack.');
@@ -182,7 +200,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
     const payment = this.paymentRepository.create({
       company_id: companyId, kind: dto.kind, package_id: pkg?.id ?? null, billing_cycle: dto.kind === 'subscription' ? cycle : null,
-      token_pack_id: pack?.id ?? null, sms_pack_id: smsPackId, sms_credits: smsCredits, description, amount, currency: 'LKR', method: dto.method, status: 'pending', auto_renew: autoRenew,
+      token_pack_id: pack?.id ?? null, sms_pack_id: smsPackId, sms_credits: smsCredits, ai_helper_pack_id: helperPackId, ai_helper_credits: helperCredits, description, amount, currency: 'LKR', method: dto.method, status: 'pending', auto_renew: autoRenew,
       order_id: `AM${companyId}-${Date.now().toString(36).toUpperCase()}`, created_by_user_id: Number(user.id),
     });
 
@@ -413,6 +431,10 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       if (smsCredits > 0) {
         await addSmsCredits(this.dataSource, companyId, smsCredits, 'buy', `Bought: ${smsPack?.name ?? 'SMS pack'} (payment #${payment.id})`, `payment-${payment.id}`, payment.created_by_user_id);
       }
+    }
+    if (payment.kind === 'ai_helper_pack' && payment.ai_helper_credits) {
+      const [helperPack] = await this.dataSource.query(`SELECT name FROM ai_helper_pack WHERE id = $1`, [payment.ai_helper_pack_id]).catch(() => []);
+      await addHelperCredits(this.dataSource, companyId, num(payment.ai_helper_credits), 'buy', `Bought: ${helperPack?.name ?? 'AI Helper pack'} (payment #${payment.id})`, `payment-${payment.id}`, payment.created_by_user_id);
     }
     this.quota.forget(companyId);
     this.planService.forgetCompany(companyId);
@@ -862,6 +884,9 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
           expires_at: new Date(Date.now() + pack.valid_days * 86_400_000), created_by_user_id: null,
         }));
       }
+    }
+    if (full && payment.kind === 'ai_helper_pack' && payment.ai_helper_credits) {
+      await addHelperCredits(this.dataSource, companyId, -num(payment.ai_helper_credits), 'adjust', `Refunded: payment #${payment.id}`, `refund-${payment.id}`, null).catch((e) => this.logger.warn(`AI Helper credits not taken back for payment ${payment.id}: ${e instanceof Error ? e.message : String(e)}`));
     }
     if (full && payment.kind === 'sms_pack' && payment.sms_credits) {
       await addSmsCredits(this.dataSource, companyId, -num(payment.sms_credits), 'adjust', `Refunded: payment #${payment.id}`, `refund-${payment.id}`, null).catch((e) => this.logger.warn(`SMS credits not taken back for payment ${payment.id}: ${e instanceof Error ? e.message : String(e)}`));

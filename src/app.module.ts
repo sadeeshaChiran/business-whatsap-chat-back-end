@@ -30,6 +30,7 @@ import { TiktokModule } from './integrations/tiktok/tiktok.controller';
 import { TelegramModule } from './integrations/telegram/telegram.controller';
 import { CustomerAppModule } from './customer-app/customer-app.controller';
 import { SmsModule } from './sms/sms.controller';
+import { AiHelperModule } from './ai-helper/ai-helper.module';
 import { RealtimeModule } from './realtime/realtime.controller';
 import { PublicHelpModule } from './public-help/public-help';
 import { PublicDemoModule } from './public-demo/public-demo';
@@ -76,6 +77,7 @@ if (!supabaseDatabaseUrl) {
     TelegramModule,
     CustomerAppModule,
     SmsModule,
+    AiHelperModule,
     SalesBotModule,
     ActivityLogModule,
     RealtimeModule,
