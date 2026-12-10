@@ -1,4 +1,5 @@
 import { InvoiceDoc, renderInvoicePdf } from './invoice-pdf';
+import { PAYMENT_IS_BANK_SQL } from '../sales-bot/payment-kind';
 import { metaSendError } from '../common/meta-error';
 import type { WhatsappTextOptions } from '../integrations/whatsapp/interfaces/whatsapp-service.interface';
 import { isTestPhone, testSendResult } from '../common/test-phone';
@@ -112,6 +113,12 @@ type CompanyContactRow = {
   labels?: Array<{ id: number; name: string; color_code: string }>;
   /** where the chat came from: an ad / shared post, a short link or QR, a broadcast (null = the customer wrote by themselves) */
   origin?: ChatOrigin | null;
+  /** the customer has notes (Customer notes) */
+  has_notes?: boolean;
+  /** orders of this customer that are not cancelled */
+  orders?: number;
+  /** the bot sent an order summary and no order came after it (the customer did not confirm) */
+  summary_not_ordered?: boolean;
 };
 export type ChatOrigin = { source: 'ad' | 'post' | 'link' | 'broadcast'; label: string; at: Date | string | null };
 
@@ -149,7 +156,7 @@ export function followUpView(conversation: BotConversation) {
  */
 /** Orders page query (all optional; `page` switches the answer to { items, total, page, size, counts }). */
 export type NoteListQuery = { page?: string; size?: string; q?: string; status?: string; author?: string; agent?: string; from?: string; to?: string };
-export type OrderListQuery = { page?: string; size?: string; q?: string; status?: string; agent?: string; from?: string; to?: string; by?: string; made_by?: string };
+export type OrderListQuery = { page?: string; size?: string; q?: string; status?: string; agent?: string; from?: string; to?: string; by?: string; made_by?: string; payment?: string };
 
 export function chatSearch(search?: string | null): { text: string; digits: string | null } | null {
   const term = String(search ?? '').trim().slice(0, 60);
@@ -1947,6 +1954,7 @@ export class BotAdminService {
     const labelsByConversation = new Map<number, Array<{ id: number; name: string; color_code: string }>>();
     const originByConversation = new Map<number, ChatOrigin | null>();
     const fromComment = new Set<number>();
+    const extraByConversation = new Map<number, { has_notes: boolean; orders: number; summary_not_ordered: boolean }>();
 
     if (conversationIds.length > 0) {
       // Only the newest message per conversation (was: every message of every conversation).
@@ -2018,6 +2026,27 @@ export class BotAdminService {
                 OR m.source IN ('social-private-reply', 'social-comment-card'))`, [conversationIds]).catch(() => []);
       for (const row of commentRows) fromComment.add(Number(row.conversation_id));
 
+      // inbox filters: customers with notes, customers who ordered, order summary sent but no order after it
+      const extraRows: Array<{ id: number; has_notes: boolean; orders: number; summary_not_ordered: boolean }> = await this.messageRepository.query(`
+        SELECT c.id,
+               EXISTS (SELECT 1 FROM bot_customer_note n
+                        WHERE n.bot_channel_user_id = c.bot_channel_user_id AND CAST(n.company_id AS BIGINT) = $2::bigint) AS has_notes,
+               (SELECT COUNT(*)::int FROM bot_order o
+                 WHERE o.bot_channel_user_id = c.bot_channel_user_id AND CAST(o.company_id AS BIGINT) = $2::bigint
+                   AND o.status::text <> 'Cancelled') AS orders,
+               COALESCE((SELECT NOT EXISTS (SELECT 1 FROM bot_order o
+                                             WHERE o.bot_channel_user_id = c.bot_channel_user_id AND CAST(o.company_id AS BIGINT) = $2::bigint
+                                               AND o.status::text <> 'Cancelled'
+                                               -- order time is a plain timestamp: one day of slack so a time-zone gap never hides a real order
+                                               AND o.created_at >= (MAX(e.created_at) AT TIME ZONE 'UTC') - interval '1 day')
+                           FROM product_demand_event e
+                          WHERE e.conversation_id = c.id AND e.event = 'cart' AND NOT e.is_test
+                         HAVING COUNT(*) > 0), FALSE) AS summary_not_ordered
+          FROM bot_conversation c WHERE c.id = ANY($1)`, [conversationIds, companyId]).catch(() => []);
+      for (const row of extraRows) {
+        extraByConversation.set(Number(row.id), { has_notes: row.has_notes === true, orders: Number(row.orders) || 0, summary_not_ordered: row.summary_not_ordered === true });
+      }
+
       // Tags on each chat – used by the tag filter and the chips in the chat list.
       const labelRows = await this.conversationLabelRepository
         .createQueryBuilder('cl')
@@ -2082,6 +2111,9 @@ export class BotAdminService {
         labels: labelsByConversation.get(Number(conversation.id)) ?? [],
         origin: originByConversation.get(Number(conversation.id)) ?? null,
         from_comment: fromComment.has(Number(conversation.id)),
+        has_notes: extraByConversation.get(Number(conversation.id))?.has_notes ?? false,
+        orders: extraByConversation.get(Number(conversation.id))?.orders ?? 0,
+        summary_not_ordered: extraByConversation.get(Number(conversation.id))?.summary_not_ordered ?? false,
       };
     });
   }
@@ -3937,6 +3969,9 @@ export class BotAdminService {
       }
       // who made the order: bot / agent / admin
       if (['bot', 'agent', 'admin'].includes(String(query.made_by))) qb.andWhere('o.created_by = :madeBy', { madeBy: String(query.made_by) });
+      // how the customer pays: bank = bank transfer / deposit, cod = everything else (cash on delivery)
+      if (query.payment === 'bank') qb.andWhere(PAYMENT_IS_BANK_SQL);
+      else if (query.payment === 'cod') qb.andWhere(`NOT ${PAYMENT_IS_BANK_SQL}`);
       const agent = String(query.agent ?? '').trim();
       if (agent === 'none') qb.andWhere('o.agent_id IS NULL');
       else if (/^\d+$/.test(agent)) qb.andWhere('o.agent_id = :filterAgent', { filterAgent: Number(agent) });
@@ -4759,10 +4794,11 @@ export class BotAdminService {
       address?: string;
       status?: BotOrderStatus;
       admin_note?: string;
+      payment_method?: string;
     },
   ) {
     const order = await this.findOrderForActor(user, orderId, ['channelUser', 'items']);
-    const before = { customer_name: order.customer_name, customer_phone: order.customer_phone, address: order.address, status: order.status, admin_note: order.admin_note };
+    const before = { customer_name: order.customer_name, customer_phone: order.customer_phone, address: order.address, status: order.status, admin_note: order.admin_note, payment_method: order.payment_method };
 
     if (payload.customer_name !== undefined) {
       order.customer_name = payload.customer_name.trim();
@@ -4778,6 +4814,9 @@ export class BotAdminService {
     }
     if (payload.admin_note !== undefined) {
       order.admin_note = payload.admin_note.trim() || null;
+    }
+    if (payload.payment_method !== undefined && payload.payment_method.trim()) {
+      order.payment_method = payload.payment_method.trim().slice(0, 60);
     }
 
     const saved = await this.orderRepository.save(order);
