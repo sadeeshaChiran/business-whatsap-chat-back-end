@@ -1,4 +1,5 @@
 import { withQuote } from '../common/message-reply';
+import { paymentKind } from './payment-kind';
 import { Inject, Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
@@ -181,6 +182,10 @@ function usageTools(tools: unknown): string {
   return names.join(',').slice(0, 300);
 }
 const PLACEHOLDER = /^\[[^\]]*\]$/;
+/** What the AI reads for a customer message WhatsApp / Meta did not share with us. */
+export const UNSEEN_MESSAGE = '[the customer sent a message WhatsApp does not show us – usually their first message after clicking an ad or a post. '
+  + 'Do NOT say it was deleted, unavailable or unsupported. Reply as to a new customer who wants details: greet them in the shop\'s first-reply '
+  + 'language and ask what they would like to know (or which product)]';
 /** Chat history sent to the bot with every message: at most this many messages and about this much text. */
 // 60 rows: the photo bubbles become one line, so the text budget (not the row count) decides how much is sent
 const HISTORY_ROWS = Number(process.env.SALES_BOT_HISTORY_ROWS) || 60;
@@ -699,6 +704,9 @@ export class SalesBotEngineService implements OnModuleInit {
     const isShared = (row: { media_note?: string | null }) => String(row.media_note ?? '').startsWith('shared our');
     const message = pending
       .map((row) => {
+        // WhatsApp / Meta did not share what she sent (often the first message after an ad or a post, a poll, a
+        // view-once photo): never let the AI say "your message was deleted / unavailable" – greet and ask what she needs
+        if (String(row.content ?? '').startsWith('[unsupported]')) return UNSEEN_MESSAGE;
         let text = String(row.content ?? '').split('\n').filter((line) => !PLACEHOLDER.test(line.trim())).join('\n').trim();
         // a pasted link to one of our posts / reels → what that post says
         if (row.media_note && (row.message_type !== 'image' || isShared(row))) text = `${text}\n[the customer ${row.media_note}]`.trim();
@@ -2308,6 +2316,17 @@ export class SalesBotEngineService implements OnModuleInit {
     }
   }
 
+  /** the shop's payment text (Settings -> payment methods): decides COD or bank when the customer did not say */
+  private async shopPaymentMethods(companyId: number): Promise<string> {
+    try {
+      const rows: Array<{ payment_methods: string | null }> = await this.orderRepository.query(
+        'SELECT payment_methods FROM bot_sales_settings WHERE company_id = $1 LIMIT 1', [companyId]);
+      return String(rows?.[0]?.payment_methods ?? '');
+    } catch {
+      return '';
+    }
+  }
+
   private async handleOrder(companyId: number, conversation: BotConversation, channelUser: BotChannelUser,
     order: SalesBotOrder, session: BotSession, wantSummary = false, customerText = '', who = ''): Promise<string> {
     // "ok" after the summary: the AI (often the small model) may send the order without the items / name / address it
@@ -2367,7 +2386,7 @@ export class SalesBotEngineService implements OnModuleInit {
     const pending: PendingOrder = {
       items, subtotal, delivery_area: zone?.area ?? (area || null), total_weight_kg: totalWeight,
       delivery_fee: fee, total, customer_name: name, customer_phone: phone, address,
-      payment_method: String(order.payment_method || 'COD').slice(0, 60), summary_shown: summaryShown,
+      payment_method: paymentKind(order.payment_method || previous?.payment_method, await this.shopPaymentMethods(companyId)), summary_shown: summaryShown,
       ...(otherPhones.length ? { other_phones: otherPhones } : {}),
     };
     pending.notes = previous?.notes ?? [];

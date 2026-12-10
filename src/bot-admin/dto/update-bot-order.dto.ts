@@ -38,4 +38,10 @@ export class UpdateBotOrderDto {
   @IsOptional()
   @IsString()
   admin_note?: string;
+
+  @ApiPropertyOptional({ example: 'Bank transfer' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  payment_method?: string;
 }
