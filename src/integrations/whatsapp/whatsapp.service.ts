@@ -222,6 +222,32 @@ export class WhatsappService {
     };
   }
 
+  /**
+   * The real content of a message we first saved as "[unsupported]" (same Meta message id, same company):
+   * replaces the placeholder and returns its conversation id, else null.
+   */
+  async fillUnsupportedPlaceholder(
+    channel: Pick<WhatsappChannel, 'company_id'>,
+    normalized: Pick<NormalizedWhatsAppInbound, 'message_id'>,
+    row: InboundRow | null,
+  ): Promise<number | null> {
+    const messageId = normalized.message_id?.trim();
+    if (!messageId || !row?.content || row.content.startsWith('[unsupported]')) return null;
+    const rows: Array<{ conversation_id: number }> = await this.messageRepository.manager.query(
+      `UPDATE bot_message m SET content = $3, message_type = $4, media_url = COALESCE($5, m.media_url), updated_at = NOW()
+         FROM bot_conversation c JOIN bot_channel_user cu ON cu.id = c.bot_channel_user_id
+        WHERE m.conversation_id = c.id AND cu.company_id = $2 AND m.provider_message_id = $1 AND m.platform = 'whatsapp'
+          AND m.direction::text = 'inbound' AND m.content LIKE '[unsupported]%'
+        RETURNING m.conversation_id`,
+      [messageId, Number(channel.company_id), row.content, row.message_type, row.media_url ?? null]).catch((error: unknown) => {
+      this.logger.warn(`unsupported placeholder not filled: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    });
+    // pg returns [rows, count] for UPDATE … RETURNING through manager.query
+    const list = (Array.isArray(rows[0]) ? rows[0] : rows) as Array<{ conversation_id: number }>;
+    return list.length ? Number(list[0].conversation_id) : null;
+  }
+
   private async processNormalizedInbound(
     body: unknown,
     normalized: NormalizedWhatsAppInbound,
@@ -246,6 +272,20 @@ export class WhatsappService {
     }
 
     await this.whatsappChannelRepository.update(channel.id, { last_used_at: new Date() });
+
+    // Meta (mostly coexistence numbers, first message after an ad) first sends a message as "unsupported – This message
+    // is unavailable" and a few seconds later the SAME message id again with the real text and the ad (referral).
+    // Fill the placeholder with the real message and let ad tracking and the bot see it.
+    const upgraded = await this.fillUnsupportedPlaceholder(channel, normalized, row);
+    if (upgraded) {
+      await MarketingHook.run(body, 'whatsapp');
+      const botOn = channel.bot_enabled !== false;
+      const sales = botOn && SalesBotHook.isActive() && (await SalesBotHook.notify({
+        companyId: Number(channel.company_id), conversationId: upgraded, phone: normalized.phone, provider: normalized.provider,
+      }));
+      return { accepted: true, routed: true, upgraded_unsupported: true, company_id: Number(channel.company_id), provider: normalized.provider, normalized, sales_bot: sales };
+    }
+
     const routing = await this.agentRoutingService.handleWhatsAppInboundForRouting(
       Number(channel.company_id),
       normalized.phone,

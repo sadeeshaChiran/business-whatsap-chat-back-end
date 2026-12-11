@@ -184,8 +184,10 @@ function usageTools(tools: unknown): string {
 const PLACEHOLDER = /^\[[^\]]*\]$/;
 /** What the AI reads for a customer message WhatsApp / Meta did not share with us. */
 export const UNSEEN_MESSAGE = '[the customer sent a message WhatsApp does not show us – usually their first message after clicking an ad or a post. '
-  + 'Do NOT say it was deleted, unavailable or unsupported. Reply as to a new customer who wants details: greet them in the shop\'s first-reply '
-  + 'language and ask what they would like to know (or which product)]';
+  + 'Do NOT say it was deleted, unavailable or unsupported. We do not know which ad or product it was, so do not guess. '
+  + 'Reply as to a new customer who wants details: greet them in the shop\'s first-reply language and ask which product / service they saw '
+  + '(when the shop has only a few, name them in ONE short line). Do NOT send photos or full details of several products now – leave '
+  + 'photo_product_ids empty; send the photos and details of the one they choose in the next reply]';
 /** Chat history sent to the bot with every message: at most this many messages and about this much text. */
 // 60 rows: the photo bubbles become one line, so the text budget (not the row count) decides how much is sent
 const HISTORY_ROWS = Number(process.env.SALES_BOT_HISTORY_ROWS) || 60;
@@ -577,6 +579,12 @@ export class SalesBotEngineService implements OnModuleInit {
     const [last] = await this.messageRepository.query(
       `SELECT content, message_type FROM bot_message WHERE conversation_id = $1 AND direction::text = 'inbound' ORDER BY id DESC LIMIT 1`,
       [event.conversationId]).catch(() => []);
+    // "[unsupported]" (often the first message after an ad): Meta usually sends the real text + the ad a few seconds
+    // later with the same message id – wait for it, so the reply is about the ad, not a guess
+    if (String(last?.content ?? '').startsWith('[unsupported]')) {
+      this.schedule(event.companyId, event.conversationId, Number(process.env.SALES_BOT_UNSEEN_WAIT_MS ?? 15000) || 15000);
+      return true;
+    }
     this.schedule(event.companyId, event.conversationId, undefined, looksFinished(String(last?.content ?? ''), String(last?.message_type ?? '')));
     return true;
   }
